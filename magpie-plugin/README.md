@@ -66,7 +66,8 @@ node magpie-plugin/tools/kyc-check.mjs --json --concurrency 4
 ## 功能
 
 - **完整工具调用链路**：magpie 网关把任意 agent（Claude Code / Codex / Gemini CLI…）的请求翻译成 Anthropic Messages，插件把工具声明注入上游、流式回传原生 `tool_use` 块、多轮 `tool_result` 历史转写进 prompt。
-- **伪工具兜底**：模型在正文里输出 `<function_calls>` / `[TOOL_CALL …]` 标记时，自动解析成正式工具调用并升级 `stop_reason`，只有已声明的工具名会被转换。
+- **Claude Web 沙箱别名兼容与 Codex 防护**：经由 Schema 严格校验后，自动把上游误发的 `str_replace` → `Edit`、`view` → `Read`、`create_file` → `Write`、`bash_tool` → `Bash` / `exec_command`；并在 Codex 工具集下禁止误将文本读操作提示为 `view_image`。
+- **伪工具兜底**：模型在正文里输出 XML（`<function_calls>` / `<invoke>`）、`[TOOL_CALL …]` 或原始 JSON 工具调用数组/对象（如 `[{"name":"...","arguments":{...}}]`）时，按严格白名单自动解析成原生工具调用并升级 `stop_reason`；仅转换已声明的工具且忽略代码围栏示例与普通 JSON 文本。
 - **代理侧托管工具（可选）**：`hostedTools` 打开后，插件代执行 MCP（Streamable HTTP 与 stdio 子进程均支持）、`load_skill`（读取技能目录 SKILL.md）与 `tool_search`（本地检索已声明工具）；若同时开启 `webTools`，还会注入内置 `web_search`（DuckDuckGo 搜索）与 `web_fetch`（公开网页纯文本抓取），执行结果自动回灌续写。
 - **Magpie 原生 `tool:` 工具导出**：插件同时在顶层导出 `web_search` 与 `web_fetch`（带 SSRF 防护、DNS 重绑定防护、HTTPS 防降级重定向、`allowedFetchHosts` 域名白名单与 LRU+TTL 缓存），可直接作为 magpie 工具提供给任意 agent 调用。
 - **上游会话复用（可选）**：开启 `reuseConversation` 后，按 `(accountKey, model, sessionId, system, 历史消息前缀)` 构造单调递增哈希缓存；同一会话（来自 `x-magpie-conversation` / `x-magpie-session` / `x-opencode-session` / `x-conversation-id` / `x-session-id`）的连续纯文本多轮对话命中时，仅向 `/completion` 发送最新一条 user 消息与 `parent_message_uuid`（上游返回 400/404 时自动回退新建对话）。

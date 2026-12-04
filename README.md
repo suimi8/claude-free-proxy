@@ -1,10 +1,10 @@
 # Claude Desktop (free) → OpenAI 兼容反代
 
-[![Node.js >=22.19.0](https://img.shields.io/badge/Node.js-%3E%3D22.19.0-43853d?logo=node.js)](package.json) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Node.js >=22.19.0](https://img.shields.io/badge/Node.js-%3E%3D22.19.0-43853d?logo=node.js)](package.json) [![Compatible with Magpie](https://img.shields.io/badge/Magpie-Plugin%20Compatible-7c3aed)](https://github.com/yetone/magpie) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-将你有权使用的 Claude Desktop 会话接入本地 HTTP 服务。网关提供 Chat Completions、Responses 和 Messages 接口，支持流式输出、工具调用和多轮对话。WebUI 与 API 共用一个端口，默认地址为 `http://127.0.0.1:8787`。
+将你有权使用的 Claude Desktop 会话接入本地 HTTP 服务。网关提供 Chat Completions、Responses 和 Messages 接口，支持流式输出、工具调用和多轮对话；同时仓库内附带零运行时依赖的原生 [Magpie](https://github.com/yetone/magpie) 插件（`magpie-plugin/`），支持直接加载进 Magpie 网关使用。WebUI 与 API 共用一个端口，默认地址为 `http://127.0.0.1:8787`。
 
-[快速上手](#快速上手) · [Docker 部署](#docker-部署) · [客户端接入](#客户端接入) · [版本与更新](#版本与更新) · [WebUI 请求日志](#webui-请求日志) · [故障排查](#故障排查) · [数据备份与升级](#数据备份与升级)
+[快速上手](#快速上手) · [Magpie 插件](#magpie-插件) · [Docker 部署](#docker-部署) · [客户端接入](#客户端接入) · [版本与更新](#版本与更新) · [WebUI 请求日志](#webui-请求日志) · [故障排查](#故障排查) · [数据备份与升级](#数据备份与升级)
 
 ## 快速上手
 
@@ -57,7 +57,7 @@ docker run -d --name claude-free-proxy --restart unless-stopped \
 
 ## 版本与更新
 
-当前正式版为 **v0.5.6**。WebUI 顶栏显示当前版本和 GitHub 仓库入口。点击版本号可查看发布说明、作者主页和检查时间。网关在启动后检查正式 Release，此后每六小时检查一次。管理员可以手动检查或点击「立即更新」。热更新切换时旧进程退出后新进程才监听，存在约 1-3 秒不可用窗口，并非零中断；若更新变更了启动器（`serve.mjs`）或运行依赖，需下载完整发布包手动升级，界面会明确提示。
+当前正式版为 **v0.5.7**。WebUI 顶栏显示当前版本和 GitHub 仓库入口。点击版本号可查看发布说明、作者主页和检查时间。网关在启动后检查正式 Release，此后每六小时检查一次。管理员可以手动检查或点击「立即更新」。热更新切换时旧进程退出后新进程才监听，存在约 1-3 秒不可用窗口，并非零中断；若更新变更了启动器（`serve.mjs`）或运行依赖，需下载完整发布包手动升级，界面会明确提示。
 
 用 `npm start`、`start.cmd` 或 Compose 启动时可安装热更新。网关先核对发布附件的 SHA-256，再等待在途请求结束，随后短暂切换进程。新版通过就绪检查后才记为当前版本，启动失败会回到上一版。数据目录保存生效版本。运行依赖、启动器变化或本地代码与新版发生冲突时，界面会提示使用完整发布包。
 
@@ -178,7 +178,32 @@ for chunk in response:
 
 ## Magpie 插件
 
-仓库内附带了 [magpie](https://github.com/yetone/magpie) 的 provider 插件 [magpie-plugin/](magpie-plugin/README.md)（`magpie-claude-free-web`），可直接把 Claude Desktop 免费网页会话接入 magpie 网关，无需独立 HTTP 端口；支持多账号 failover、5h/7d 用量探测、代理侧 MCP/skills 托管工具与批量导入现有 `accounts.json`。详见 [magpie-plugin/README.md](magpie-plugin/README.md)。
+本项目附带的 [magpie-plugin/](magpie-plugin/README.md)（`magpie-claude-free-web`）完全兼容 [yetone/magpie](https://github.com/yetone/magpie)，可直接作为原生 provider 插件接入 Magpie 网关使用（无需额外启动独立 HTTP 端口）：
+
+```sh
+magpie plugin add ./magpie-plugin     # 本地路径加载（零运行时依赖）
+magpie plugin login claude-free       # 粘贴 sessionKey/cookie，或浏览器登录自动捕获
+magpie provider test claude-free      # 验证可用性
+
+# 从现有独立反代批量导入 accounts.json（按凭据自动去重并在写前备份）
+node magpie-plugin/tools/import-accounts.mjs ./accounts.json
+```
+
+核心兼容特性：
+
+- **零运行时依赖**：直接运行在 Magpie / Bun 插件宿主内，完整复用反代核心协议与事件校验逻辑。
+- **多账号轮询与 429 自动换号**：由 Magpie 调度多账号并发与跨账号 failover，支持 5h/7d 用量窗口主动探测、`Retry-After` 透传与 Cloudflare 风暴熔断退避。
+- **维护与浏览器验证工具**：内置 `cf-verify`（过 CF 人机验证）、`kyc-check`（只读查组织 KYC 状态）、`open-web` 卡片快捷操作及 CLI 批量工具（`tools/cf-verify.mjs`、`tools/kyc-check.mjs`）。
+- **可选扩展能力**：支持 `reuseConversation`（上游纯文本会话复用）及代理侧托管工具（MCP、skills、`tool_search`、内置 `web_search` / `web_fetch`）。
+- **Claude Code / Codex 工具调用兼容**：自动转换 Claude Web 沙箱工具别名（`str_replace` → `Edit`、`view` → `Read`、`create_file` → `Write`、`bash_tool` → `Bash` / `exec_command`），内置 Codex `view_image` 误选防护与纯文本 JSON 工具数组 / XML / `[TOOL_CALL]` 兜底提取。
+
+完整选项与命令行说明请参见 [magpie-plugin/README.md](magpie-plugin/README.md)。开发或同步代码后可运行：
+
+```sh
+node magpie-plugin/tools/sync-check.mjs   # 校验核心模块同步与零依赖不变量
+node magpie-plugin/test/check.mjs         # Node 端到端测试（30 场景）
+bun magpie-plugin/test/check.mjs          # Bun 端到端测试（30 场景）
+```
 
 ## 项目结构
 

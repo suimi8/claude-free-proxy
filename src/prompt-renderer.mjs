@@ -192,7 +192,7 @@ function buildToolCallingInstruction(body) {
     '[TOOL CALLING INSTRUCTION]\n' +
     '1. You are equipped with real tools via native tool_use. Invoke only the tools explicitly declared in the tools list.\n' +
     '2. The tags "[TOOL_CALL ...]" and "[TOOL_RESULT ...]" in previous messages are historical conversation transcription markers only.\n' +
-    '3. CRITICAL: When calling tools, you MUST invoke native tool calls (tool_use). NEVER output literal "[TOOL_CALL ...]", "<function_calls>", or "<invoke>" text in your response content.\n' +
+    '3. CRITICAL: When calling tools (including parallel tool calls), you MUST invoke native tool calls (tool_use). NEVER output literal "[TOOL_CALL ...]", "<function_calls>", "<invoke>", or raw JSON tool-call arrays/objects like [{"name":"...","arguments":{...}}] in your response content.\n' +
     `4. Internal web/container sandbox tools (${absentSandbox.join(', ')}) do NOT exist in this session and MUST NEVER be called.${rule4Tail}\n` +
     rule5
   );

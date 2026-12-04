@@ -39,6 +39,7 @@
   .pill.bad { color: var(--red); background: var(--red-soft); }
   .pill.info { color: var(--blue); background: var(--blue-soft); }
   .pill.mute { color: var(--sub); background: #eef2f7; }
+  .pill.magpie { color: var(--violet); background: #f3eefe; }
   .hspacer { flex: 1; }
 
   /* ---------- 布局 ---------- */
@@ -62,6 +63,11 @@
   .mini { border: 1px solid #c9d9ff; background: #fff; color: var(--blue2);
     border-radius: 8px; padding: 2px 9px; font-size: 12px; font-weight: 600; }
   .mini:hover { background: var(--blue-soft); }
+  .strip.magpie-banner { background: linear-gradient(90deg, #f5f3ff, #eef4ff); border-color: #ddd6fe; color: #3b2d7a; }
+  .strip.magpie-banner a { color: var(--violet); font-weight: 600; text-decoration: none; }
+  .strip.magpie-banner a:hover { text-decoration: underline; }
+  .strip.magpie-banner a.mini { border-color: #d8c8ff; color: var(--violet); text-decoration: none; }
+  .strip.magpie-banner a.mini:hover { background: #ede9fe; text-decoration: none; }
 
   /* ---------- 工具条 ---------- */
   .bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 12px; }
@@ -315,6 +321,12 @@
 </header>
 
 <div class="wrap">
+  <div class="strip magpie-banner" role="note" aria-label="Magpie 插件兼容提示">
+    <span class="pill magpie">🧩 兼容 Magpie</span>
+    <span>本项目附带的 <code>magpie-plugin/</code> 插件已兼容 <a href="https://github.com/yetone/magpie" target="_blank" rel="noopener noreferrer">Magpie ↗</a>，可直接接入 Magpie 网关使用（支持多账号轮询/换号、5h/7d 用量探测、Claude Code &amp; Codex 工具兼容与批量导入 <code>accounts.json</code>）。</span>
+    <span class="grow"></span>
+    <a class="mini" href="https://github.com/suimi8/claude-free-proxy/tree/main/magpie-plugin" target="_blank" rel="noopener noreferrer">查看插件文档 ↗</a>
+  </div>
   <div class="tabs">
     <button id="tabPool" class="on">👥 账号池</button>
     <button id="tabUsage">📊 账号用量</button>

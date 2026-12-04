@@ -128,6 +128,126 @@ export function isInsideCodeFence(text, offset) {
   return isOffsetInRanges(offset, getCodeFenceRanges(text, { includeUnclosed: true }));
 }
 
+const RESERVED_PSEUDO_NAMES = new Set([
+  'tool_search', 'web_search', 'web_search_preview', 'local_shell',
+  'image_generation', 'computer_use', 'file_search', 'code_interpreter', 'mcp',
+]);
+
+const JSON_CALL_ENVELOPE_KEYS = new Set([
+  'name', 'tool', 'arguments', 'input', 'parameters',
+  'id', 'call_id', 'tool_use_id', 'type', 'index',
+]);
+
+const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+function scanBalancedJson(text, startPos) {
+  const openCh = text[startPos];
+  if (openCh !== '[' && openCh !== '{') return null;
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  for (let pos = startPos; pos < text.length; pos++) {
+    const ch = text[pos];
+    if (escape) { escape = false; continue; }
+    if (ch === '\\') { if (inString) escape = true; continue; }
+    if (ch === '"') { inString = !inString; continue; }
+    if (!inString) {
+      if (ch === '{' || ch === '[') depth++;
+      else if (ch === '}' || ch === ']') {
+        depth--;
+        if (depth === 0) {
+          const expectedClose = openCh === '[' ? ']' : '}';
+          if (ch !== expectedClose) return null;
+          return { raw: text.slice(startPos, pos + 1), endIndex: pos + 1 };
+        }
+        if (depth < 0) return null;
+      }
+    }
+  }
+  return null;
+}
+
+function resolveAllowedJsonToolName(rawName, allowedSet) {
+  if (typeof rawName !== 'string') return null;
+  const trimmed = rawName.trim();
+  if (!/^[a-zA-Z0-9_\-\.:]{1,128}$/.test(trimmed)) return null;
+  if (!allowedSet) return trimmed;
+  if (allowedSet.has(trimmed)) return trimmed;
+  const lower = trimmed.toLowerCase();
+  const ciMatches = [...allowedSet].filter((toolName) => toolName.toLowerCase() === lower);
+  if (ciMatches.length === 1) return ciMatches[0];
+  if (RESERVED_PSEUDO_NAMES.has(lower)) return null;
+  const lastSeg = (toolName) => toolName.toLowerCase().slice(toolName.lastIndexOf('__') + 2);
+  const tail = [...allowedSet].filter((toolName) => lastSeg(toolName) === lower);
+  if (tail.length === 1) return tail[0];
+  return null;
+}
+
+function normalizeJsonToolCallItem(item, allowedSet) {
+  if (!isPlainObject(item)) return null;
+  let rawName;
+  let rawArgs;
+  let id;
+
+  if (isPlainObject(item.function)) {
+    const fn = item.function;
+    if (
+      !Object.hasOwn(fn, 'arguments') &&
+      !Object.hasOwn(fn, 'input') &&
+      !Object.hasOwn(fn, 'parameters')
+    ) {
+      return null;
+    }
+    rawName = fn.name;
+    rawArgs = Object.hasOwn(fn, 'arguments')
+      ? fn.arguments
+      : (Object.hasOwn(fn, 'input') ? fn.input : fn.parameters);
+    id = item.id ?? item.call_id;
+  } else {
+    if (Object.keys(item).some((k) => !JSON_CALL_ENVELOPE_KEYS.has(k))) return null;
+    if (
+      !Object.hasOwn(item, 'arguments') &&
+      !Object.hasOwn(item, 'input') &&
+      !Object.hasOwn(item, 'parameters')
+    ) {
+      return null;
+    }
+    rawName = item.name ?? item.tool;
+    rawArgs = Object.hasOwn(item, 'arguments')
+      ? item.arguments
+      : (Object.hasOwn(item, 'input') ? item.input : item.parameters);
+    id = item.id ?? item.call_id ?? item.tool_use_id;
+  }
+
+  const resolvedName = resolveAllowedJsonToolName(rawName, allowedSet);
+  if (!resolvedName) return null;
+
+  let argsStr;
+  if (typeof rawArgs === 'string') {
+    let parsedArgs;
+    try {
+      parsedArgs = JSON.parse(rawArgs);
+    } catch {
+      return null;
+    }
+    if (!isPlainObject(parsedArgs)) return null;
+    argsStr = JSON.stringify(parsedArgs);
+  } else if (isPlainObject(rawArgs)) {
+    argsStr = JSON.stringify(rawArgs);
+  } else {
+    return null;
+  }
+
+  return {
+    id: (typeof id === 'string' && id.trim()) ? id.trim() : ('call_' + randomUUID().replace(/-/g, '').slice(0, 9)),
+    type: 'function',
+    function: {
+      name: resolvedName,
+      arguments: argsStr,
+    },
+  };
+}
+
 /**
  * 快速探测文本中是否包含伪工具调用的触发标记，用于流式输出时暂停吐字并进入缓冲模式
  * 自动忽略完整闭合的 Markdown 代码围栏内部示例
@@ -136,7 +256,7 @@ export function isInsideCodeFence(text, offset) {
  */
 export function findToolCallTrigger(text) {
   if (!text || typeof text !== 'string') return -1;
-  const triggerRe = /(?:\[TOOL_CALL|<function_calls|<(?:invoke|function_call|function)\b)/gi;
+  const triggerRe = /(?:\[TOOL_CALL|<function_calls|<(?:invoke|function_call|function)\b|(?:\[\s*)?\{\s*"(?:name|tool|tool_calls|function)"\s*:|(?:\[\s*)?\{\s*"type"\s*:\s*"(?:function|tool_use)"\b)/gi;
   const fenceRanges = getCodeFenceRanges(text, { includeUnclosed: false });
   if (fenceRanges.length === 0) {
     const match = triggerRe.exec(text);
@@ -316,6 +436,59 @@ export function extractPseudoToolCalls(fullText, declaredToolNames = null) {
         }
       });
       if (cur.startIndex < firstCallIdx) firstCallIdx = cur.startIndex;
+    }
+  }
+
+  // 3. 匹配纯文本 JSON 工具调用数组或对象 (如 [{"name":"multi_agent_v1__spawn_agent","arguments":{...}}])
+  if (toolCalls.length === 0) {
+    const jsonStartRe = /(?:\[\s*(?=\{\s*"(?:name|tool|type|function|id)"\s*:)|\{\s*"(?:name|tool|tool_calls|type|function)"\s*:)/g;
+    let jm;
+    while ((jm = jsonStartRe.exec(fullText)) !== null) {
+      if (isOffsetInRanges(jm.index, fenceRanges)) continue;
+      const scanned = scanBalancedJson(fullText, jm.index);
+      if (!scanned) continue;
+      let parsed;
+      try {
+        parsed = JSON.parse(scanned.raw);
+      } catch {
+        continue;
+      }
+
+      // Advance past valid top-level JSON structures so rejected arrays or ordinary
+      // nested objects are never partially matched inside.
+      jsonStartRe.lastIndex = scanned.endIndex;
+
+      let rawItems = null;
+      if (Array.isArray(parsed)) {
+        if (parsed.length > 0) rawItems = parsed;
+      } else if (isPlainObject(parsed)) {
+        if (
+          Array.isArray(parsed.tool_calls) &&
+          parsed.tool_calls.length > 0 &&
+          Object.keys(parsed).every((k) => k === 'tool_calls' || k === 'type' || k === 'role')
+        ) {
+          rawItems = parsed.tool_calls;
+        } else {
+          rawItems = [parsed];
+        }
+      }
+      if (!rawItems) continue;
+
+      const normalized = [];
+      let allValid = true;
+      for (const item of rawItems) {
+        const call = normalizeJsonToolCallItem(item, allowedSet);
+        if (!call) {
+          allValid = false;
+          break;
+        }
+        normalized.push(call);
+      }
+      if (!allValid || normalized.length === 0) continue;
+
+      if (jm.index < firstCallIdx) firstCallIdx = jm.index;
+      toolCalls.push(...normalized);
+      jsonStartRe.lastIndex = scanned.endIndex;
     }
   }
 

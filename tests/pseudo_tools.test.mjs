@@ -803,3 +803,69 @@ test('validatedEvents translates str_replace/view/create_file/bash_tool and resp
   assert.equal(psOut.some((e) => e.content_block?.type === 'tool_use'), false);
   assert.ok(psOut.find((e) => e.type === 'content_block_delta').delta.text.includes('PowerShell'));
 });
+
+test('extractPseudoToolCalls extracts raw JSON tool-call arrays (4-way parallel spawn_agent) and enforces whitelist/fence safety', () => {
+  const parallelPayload = [
+    { name: 'multi_agent_v1__spawn_agent', arguments: { message: '分析项目 D:\\Desktop\\基于SDL的二维实时防御策略游戏设计与开发 的整体架构' } },
+    { name: 'multi_agent_v1__spawn_agent', arguments: { message: '代码质量审查 [含引号"test"与大括号{}]' } },
+    { name: 'multi_agent_v1__spawn_agent', arguments: { message: '构建系统与测试体系' } },
+    { name: 'multi_agent_v1__spawn_agent', arguments: { message: '论文文档与设计文档一致性' } },
+  ];
+  const input = `我已掌握项目结构，现在并行派出 4 个子代理。\n\n${JSON.stringify(parallelPayload)}`;
+  const idx = findToolCallTrigger(input);
+  assert.ok(idx > 0 && input.slice(idx).startsWith('[{"name":"multi_agent_v1__spawn_agent"'));
+
+  const res = extractPseudoToolCalls(input, ['multi_agent_v1__spawn_agent', 'exec_command']);
+  assert.equal(res.cleanText, '我已掌握项目结构，现在并行派出 4 个子代理。');
+  assert.equal(res.toolCalls.length, 4);
+  assert.deepEqual(res.toolCalls.map((c) => c.function.name), [
+    'multi_agent_v1__spawn_agent',
+    'multi_agent_v1__spawn_agent',
+    'multi_agent_v1__spawn_agent',
+    'multi_agent_v1__spawn_agent',
+  ]);
+  assert.deepEqual(JSON.parse(res.toolCalls[0].function.arguments), parallelPayload[0].arguments);
+  assert.deepEqual(JSON.parse(res.toolCalls[1].function.arguments), parallelPayload[1].arguments);
+
+  // OpenAI function wrapper & Anthropic tool_use flat object & short-name suffix resolution
+  const mixedText = 'Running:\n' + JSON.stringify([
+    { type: 'function', function: { name: 'exec_command', arguments: '{"cmd":"ls"}' } },
+  ]);
+  const wrapped = extractPseudoToolCalls(mixedText, ['exec_command']);
+  assert.equal(wrapped.toolCalls.length, 1);
+  assert.equal(wrapped.toolCalls[0].function.name, 'exec_command');
+  assert.deepEqual(JSON.parse(wrapped.toolCalls[0].function.arguments), { cmd: 'ls' });
+
+  const flatToolUse = extractPseudoToolCalls('{"type":"tool_use","name":"Read","input":{"file_path":"a.py"}}', ['Read']);
+  assert.equal(flatToolUse.toolCalls.length, 1);
+  assert.equal(flatToolUse.toolCalls[0].function.name, 'Read');
+  assert.deepEqual(JSON.parse(flatToolUse.toolCalls[0].function.arguments), { file_path: 'a.py' });
+
+  const shortSuffix = extractPseudoToolCalls('[{"name":"spawn_agent","arguments":{"message":"go"}}]', ['multi_agent_v1__spawn_agent']);
+  assert.equal(shortSuffix.toolCalls.length, 1);
+  assert.equal(shortSuffix.toolCalls[0].function.name, 'multi_agent_v1__spawn_agent');
+
+  // Safety guards: ordinary JSON, undeclared tool, partial mixed array, markdown code fence
+  const ordinary = extractPseudoToolCalls('示例用户对象: {"name":"Alice","role":"admin"}', ['multi_agent_v1__spawn_agent']);
+  assert.equal(ordinary.toolCalls.length, 0);
+
+  const undeclared = extractPseudoToolCalls('[{"name":"evil","arguments":{}}]', ['multi_agent_v1__spawn_agent']);
+  assert.equal(undeclared.toolCalls.length, 0);
+
+  const partialBad = extractPseudoToolCalls(
+    '[{"name":"multi_agent_v1__spawn_agent","arguments":{"message":"ok"}},{"name":"evil","arguments":{}}]',
+    ['multi_agent_v1__spawn_agent']
+  );
+  assert.equal(partialBad.toolCalls.length, 0);
+
+  const fenced = '```json\n[{"name":"multi_agent_v1__spawn_agent","arguments":{"message":"hi"}}]\n```';
+  assert.equal(findToolCallTrigger(fenced), -1);
+  assert.equal(extractPseudoToolCalls(fenced, ['multi_agent_v1__spawn_agent']).toolCalls.length, 0);
+
+  // Prompt rule 3 warning
+  const p = renderPrompt({
+    tools: [{ name: 'multi_agent_v1__spawn_agent', input_schema: { type: 'object', properties: { message: { type: 'string' } } } }],
+    messages: [{ role: 'user', content: 'spawn' }],
+  });
+  assert.ok(p.includes('raw JSON tool-call arrays/objects'));
+});

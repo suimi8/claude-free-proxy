@@ -280,6 +280,24 @@ function scriptCompletion(scenario, count, body) {
     events.push({ type: 'message_stop' });
     return events;
   }
+  if (scenario === 'JSON_PSEUDO_TOOLS' && count === 1) {
+    const payload = JSON.stringify([
+      { name: 'multi_agent_v1__spawn_agent', arguments: { message: '分析项目 D:\\Desktop\\SDL_Game 架构' } },
+      { name: 'multi_agent_v1__spawn_agent', arguments: { message: '分析项目 D:\\Desktop\\SDL_Game 代码质量' } },
+    ]);
+    events.push(messageStart());
+    events.push(...textBlock(`我现在并行派出 2 个子代理。\n\n${payload}`));
+    events.push(stopDelta('end_turn'));
+    events.push({ type: 'message_stop' });
+    return events;
+  }
+  if (scenario === 'PLAIN_JSON_TEXT' && count === 1) {
+    events.push(messageStart());
+    events.push(...textBlock('配置示例：{"name":"demo","count":1}'));
+    events.push(stopDelta('end_turn'));
+    events.push({ type: 'message_stop' });
+    return events;
+  }
   if (scenario === 'REUSE') {
     if (count === 1) {
       events.push(messageStart({ uuid: '22222222-3333-4444-8555-666666666666' }));
@@ -1301,7 +1319,7 @@ async function main() {
         `assert.equal(resolveProxy('https://claude.ai/api', 'direct'), '', 'explicit direct 应禁用代理');`,
         `assert.equal(resolveProxy('https://claude.ai/api', false), '');`,
       ].join(' ');
-      await promisify(execFile)(process.execPath, ['--input-type=module', '-e', envProbeScript], {
+      await promisify(execFile)(process.execPath, ['-e', envProbeScript], {
         env: {
           ...process.env,
           HTTP_PROXY: 'http://127.0.0.1:7890',
@@ -2662,6 +2680,82 @@ async function main() {
         new_string: 'const a = 2;',
       });
       assert.equal(events.find((e) => e.type === 'message_delta').delta.stop_reason, 'tool_use');
+    },
+
+    async 'AB 纯文本 JSON 工具调用数组兜底提取（含并行子代理）'() {
+      await reset();
+      const tools = [
+        {
+          name: 'multi_agent_v1__spawn_agent',
+          input_schema: {
+            type: 'object',
+            properties: { message: { type: 'string' } },
+            required: ['message'],
+          },
+        },
+        {
+          name: 'exec_command',
+          input_schema: {
+            type: 'object',
+            properties: { cmd: { type: 'string' } },
+            required: ['cmd'],
+          },
+        },
+      ];
+
+      // 1. renderPrompt 规则 3 应明确禁止输出纯文本 JSON 工具数组
+      const prompt = renderPrompt({
+        tools,
+        messages: [{ role: 'user', content: 'spawn 2 agents' }],
+      });
+      assert.ok(prompt.includes('raw JSON tool-call arrays/objects'), 'prompt 规则 3 应禁止输出纯文本 JSON 工具调用数组');
+
+      // 2. E2E 流式测试：上游在正文中输出 2 个并行 multi_agent_v1__spawn_agent JSON 数组
+      const { call } = await newPlugin({ base: BASE });
+      const res = await call({
+        model: 'claude-sonnet-5-5',
+        max_tokens: 1024,
+        stream: true,
+        tools,
+        messages: [{ role: 'user', content: 'SCENARIO:JSON_PSEUDO_TOOLS run parallel' }],
+      });
+      assert.equal(res.status, 200);
+      const events = parseSse(await res.text());
+      const toolStarts = events.filter((e) => e.type === 'content_block_start' && e.content_block?.type === 'tool_use');
+      assert.equal(toolStarts.length, 2, '应把 2 元 JSON 工具数组提取为 2 个原生 tool_use');
+      assert.deepEqual(toolStarts.map((s) => s.content_block.name), ['multi_agent_v1__spawn_agent', 'multi_agent_v1__spawn_agent']);
+      const argPayloads = events
+        .filter((e) => e.type === 'content_block_delta' && e.delta?.type === 'input_json_delta')
+        .map((e) => JSON.parse(e.delta.partial_json));
+      assert.deepEqual(argPayloads, [
+        { message: '分析项目 D:\\Desktop\\SDL_Game 架构' },
+        { message: '分析项目 D:\\Desktop\\SDL_Game 代码质量' },
+      ]);
+      const texts = events
+        .filter((e) => e.type === 'content_block_delta' && e.delta?.type === 'text_delta')
+        .map((e) => e.delta.text)
+        .join('');
+      assert.ok(texts.includes('我现在并行派出 2 个子代理。'));
+      assert.ok(!texts.includes('multi_agent_v1__spawn_agent'), 'JSON 工具数组应从正文剥离');
+      assert.equal(events.find((e) => e.type === 'message_delta').delta.stop_reason, 'tool_use');
+
+      // 3. 普通非工具 JSON 文本应原样下发，不误触发
+      const plainRes = await call({
+        model: 'claude-sonnet-5-5',
+        max_tokens: 256,
+        stream: true,
+        tools,
+        messages: [{ role: 'user', content: 'SCENARIO:PLAIN_JSON_TEXT show config' }],
+      });
+      assert.equal(plainRes.status, 200);
+      const plainEvents = parseSse(await plainRes.text());
+      assert.equal(plainEvents.some((e) => e.content_block?.type === 'tool_use'), false, '普通 JSON 文本不应提取为 tool_use');
+      const plainText = plainEvents
+        .filter((e) => e.type === 'content_block_delta' && e.delta?.type === 'text_delta')
+        .map((e) => e.delta.text)
+        .join('');
+      assert.ok(plainText.includes('{"name":"demo","count":1}'));
+      assert.equal(plainEvents.find((e) => e.type === 'message_delta').delta.stop_reason, 'end_turn');
     },
   };
 
