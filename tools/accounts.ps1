@@ -2,14 +2,15 @@
   accounts.ps1 —— 多账号管理 CLI（直接打反代的 /v1/accounts 端点）
 
   前提：反代已在运行（start.cmd）
+  注意：管理端点需要 role: admin 的管理 Key（可在私有 config.json 中查看）
 
   用法：
-    .\accounts.ps1 -List
-    .\accounts.ps1 -Add -Label example -SessionKey $env:SESSION_KEY -Key $env:PROXY_API_KEY
-    .\accounts.ps1 -Disable <id>
-    .\accounts.ps1 -Enable <id>
-    .\accounts.ps1 -Remove <id>
-    .\accounts.ps1 -Strategy least-loaded
+    .\accounts.ps1 -List -Key $env:PROXY_ADMIN_KEY
+    .\accounts.ps1 -Add -Label example -SessionKey $env:SESSION_KEY -Key $env:PROXY_ADMIN_KEY
+    .\accounts.ps1 -Disable <id> -Key $env:PROXY_ADMIN_KEY
+    .\accounts.ps1 -Enable <id> -Key $env:PROXY_ADMIN_KEY
+    .\accounts.ps1 -Remove <id> -Key $env:PROXY_ADMIN_KEY
+    .\accounts.ps1 -Strategy least-loaded -Key $env:PROXY_ADMIN_KEY
 
   sessionKey 从哪来：
     浏览器登录 claude.ai 后，开发者工具 -> Application -> Cookies -> claude.ai -> sessionKey
@@ -32,13 +33,47 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Px = "http://127.0.0.1:$Port"
-$hdr = @{ "Content-Type" = "application/json" }
+$hdr = @{ "Content-Type" = "application/json; charset=utf-8" }
 if ($Key) { $hdr["Authorization"] = "Bearer $Key" }
 
 function Show($obj) { $obj | ConvertTo-Json -Depth 8 }
 
+function Format-ResetTime($raw) {
+  if ($null -eq $raw -or "$raw".Trim() -eq "") { return "-" }
+  $text = "$raw".Trim()
+  if ($text -match '^\d+$') {
+    $num = [int64]$text
+    if ($num -gt 1000000000000) {
+      return [DateTimeOffset]::FromUnixTimeMilliseconds($num).LocalDateTime.ToString("yyyy-MM-dd HH:mm:ss")
+    }
+    return [DateTimeOffset]::FromUnixTimeSeconds($num).LocalDateTime.ToString("yyyy-MM-dd HH:mm:ss")
+  }
+  $dt = [DateTimeOffset]::MinValue
+  if ([DateTimeOffset]::TryParse($text, [ref]$dt)) {
+    return $dt.LocalDateTime.ToString("yyyy-MM-dd HH:mm:ss")
+  }
+  return $text
+}
+
+function Invoke-GatewayJson([string]$Uri, [string]$Method = "Get", $BodyObj = $null, [int]$Timeout = 20) {
+  try {
+    if ($null -ne $BodyObj) {
+      $json = if ($BodyObj -is [string]) { $BodyObj } else { $BodyObj | ConvertTo-Json -Depth 8 -Compress }
+      $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+      return Invoke-RestMethod $Uri -Method $Method -Headers $hdr -Body $bytes -ContentType "application/json; charset=utf-8" -TimeoutSec $Timeout
+    }
+    return Invoke-RestMethod $Uri -Method $Method -Headers $hdr -TimeoutSec $Timeout
+  } catch {
+    $resp = $_.Exception.Response
+    if ($resp -and ($resp.StatusCode.value__ -eq 401 -or $resp.StatusCode.value__ -eq 403)) {
+      Write-Host "[!] 鉴权或权限失败 (HTTP $($resp.StatusCode.value__))：管理接口必须传入 role=admin 的管理 Key（-Key `$env:PROXY_ADMIN_KEY）" -ForegroundColor Red
+    }
+    throw
+  }
+}
+
 if ($List -or (-not $Add -and -not $Disable -and -not $Enable -and -not $Remove -and -not $Strategy)) {
-  $s = Invoke-RestMethod "$Px/v1/accounts" -Headers $hdr -TimeoutSec 20
+  $s = Invoke-GatewayJson "$Px/v1/accounts" "Get" $null 20
   Write-Host ("strategy={0}  accounts={1}  enabled={2}  eligible_now={3}  concurrency={4}/acct" -f `
       $s.strategy, $s.total, $s.enabled, $s.eligible_now, $s.per_account_concurrency) -ForegroundColor Cyan
   $s.accounts | Format-Table id, label, source, enabled, org, session_key, inflight, `
@@ -47,8 +82,9 @@ if ($List -or (-not $Add -and -not $Disable -and -not $Enable -and -not $Remove 
     Write-Host "5h 配额：" -ForegroundColor Cyan
     foreach ($a in $s.accounts) {
       if ($a.quota_5h) {
-        Write-Host ("  {0,-16} {1}  util={2:P0}  resets={3}" -f $a.label, $a.quota_5h.status, `
-            $a.quota_5h.utilization, ([DateTimeOffset]::FromUnixTimeSeconds($a.quota_5h.resets_at).LocalDateTime)) `
+        $util = $a.quota_5h.utilization
+        $resets = Format-ResetTime $a.quota_5h.resets_at
+        Write-Host ("  {0,-16} {1}  util={2:P0}  resets={3}" -f $a.label, $a.quota_5h.status, $util, $resets) `
           -ForegroundColor DarkGray
       }
     }
@@ -61,29 +97,25 @@ if ($Add) {
   $body = @{ label = $Label; sessionKey = $SessionKey }
   if ($Org) { $body.org = $Org }
   if ($UpstreamBase) { $body.base = $UpstreamBase }
-  $r = Invoke-RestMethod "$Px/v1/accounts" -Method Post -Headers $hdr `
-    -Body ($body | ConvertTo-Json) -TimeoutSec 60
+  $r = Invoke-GatewayJson "$Px/v1/accounts" "Post" $body 60
   Write-Host ("{0} id={1} label={2} org={3}" -f $(if ($r.created) { "已添加" } else { "已存在(已更新)" }), `
       $r.account.id, $r.account.label, $r.account.org) -ForegroundColor Green
   return
 }
 
 if ($Disable) {
-  $r = Invoke-RestMethod "$Px/v1/accounts/$Disable" -Method Patch -Headers $hdr `
-    -Body '{"enabled":false}' -TimeoutSec 20
+  $r = Invoke-GatewayJson "$Px/v1/accounts/$Disable" "Patch" '{"enabled":false}' 20
   Write-Host "已停用 $($r.account.label) ($Disable)" -ForegroundColor Yellow; return
 }
 if ($Enable) {
-  $r = Invoke-RestMethod "$Px/v1/accounts/$Enable" -Method Patch -Headers $hdr `
-    -Body '{"enabled":true}' -TimeoutSec 20
+  $r = Invoke-GatewayJson "$Px/v1/accounts/$Enable" "Patch" '{"enabled":true}' 20
   Write-Host "已启用 $($r.account.label) ($Enable)" -ForegroundColor Green; return
 }
 if ($Remove) {
-  $r = Invoke-RestMethod "$Px/v1/accounts/$Remove" -Method Delete -Headers $hdr -TimeoutSec 20
+  $r = Invoke-GatewayJson "$Px/v1/accounts/$Remove" "Delete" $null 20
   Write-Host "已删除 $Remove" -ForegroundColor Yellow; return
 }
 if ($Strategy) {
-  $r = Invoke-RestMethod "$Px/v1/pool" -Method Post -Headers $hdr `
-    -Body (@{ strategy = $Strategy } | ConvertTo-Json) -TimeoutSec 20
+  $r = Invoke-GatewayJson "$Px/v1/pool" "Post" @{ strategy = $Strategy } 20
   Write-Host "策略已切换为 $($r.strategy)" -ForegroundColor Green; return
 }

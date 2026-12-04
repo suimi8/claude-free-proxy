@@ -10,6 +10,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { safeCompareKey } from './http-auth.mjs';   // 仅依赖 node:crypto，不会形成循环 import
+import { normalizeProxyConfig, redactProxyUrl } from './network-optimizer.mjs';
 
 export function generateKey() {
   return 'sk-' + randomBytes(18).toString('hex');
@@ -36,7 +38,10 @@ function blankConfig() {
     version: 1,
     server: { port: 8787, host: '127.0.0.1' },
     // 单价仅用于「约合 ¥」展示，0 表示不展示金额
-    settings: { pricePerMillionTokens: 0 },
+    settings: {
+      pricePerMillionTokens: 0,
+      upstreamProxy: { mode: 'auto', protocol: 'http', host: '', port: 0, url: '' },
+    },
     keys: [],
   };
 }
@@ -64,7 +69,41 @@ function normalizeKey(k) {
     },
     lastUsedAt: k.lastUsedAt || null,
     lastIp: k.lastIp || null,
+    // 托管工具 / 网页抓取的按 Key 开关：只有显式写了布尔才保留；
+    // 不填默认值（保持 undefined），运行时按 role 推导（见 effectiveFlag）。
+    ...(typeof k.hostedTools === 'boolean' ? { hostedTools: k.hostedTools } : {}),
+    ...(typeof k.webFetch === 'boolean' ? { webFetch: k.webFetch } : {}),
   };
+}
+
+/**
+ * 按 Key 开关的有效值：显式布尔优先，否则按 role 推导（admin 默认开，inference 默认关）。
+ * @param {object} k key 记录
+ * @param {'hostedTools'|'webFetch'} field
+ */
+function effectiveFlag(k, field) {
+  return typeof k?.[field] === 'boolean' ? k[field] : k?.role === 'admin';
+}
+
+/**
+ * settings.tools 校验：目前只规范化 allowedFetchHosts（字符串数组 -> 小写 hostname，去重）。
+ * 传入不是普通对象、或没有 allowedFetchHosts 字段 -> 原样返回（不凭空加字段）。
+ */
+function normalizeTools(tools) {
+  if (!tools || typeof tools !== 'object' || Array.isArray(tools)) return tools;
+  if (!('allowedFetchHosts' in tools)) return tools;
+  const out = [];
+  if (Array.isArray(tools.allowedFetchHosts)) {
+    for (const h of tools.allowedFetchHosts) {
+      if (typeof h !== 'string') continue;
+      let s = h.trim().toLowerCase();
+      if (!s) continue;
+      try { s = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(s) ? s : 'http://' + s).hostname; } catch { continue; }
+      if (s && !out.includes(s)) out.push(s);
+    }
+  }
+  // 类型不对（不是数组）一律收敛成 []：绝不让字符串形态进入 includes 判断（子串误配）
+  return { ...tools, allowedFetchHosts: out };
 }
 
 const WINDOW_MS = 60 * 1000;
@@ -84,6 +123,10 @@ export function createConfigStore(file) {
     const cfg = { ...blankConfig(), ...parsed };
     cfg.server = { ...blankConfig().server, ...(parsed.server || {}) };
     cfg.settings = { ...blankConfig().settings, ...(parsed.settings || {}) };
+    // 浅合并已保留 parsed.settings.tools 子对象；这里只对其中的 allowedFetchHosts 做校验
+    const tools = normalizeTools(cfg.settings.tools);
+    if (tools !== cfg.settings.tools) cfg.settings.tools = tools;
+    cfg.settings.upstreamProxy = normalizeProxyConfig(cfg.settings.upstreamProxy);
     cfg.keys = (Array.isArray(parsed.keys) ? parsed.keys : []).map(normalizeKey);
     return cfg;
   }
@@ -104,6 +147,21 @@ export function createConfigStore(file) {
     }
   }
 
+  /** 合并热加载时内存里的运行时用量计数与最近活跃时间，避免长流请求丢账 */
+  function mergePreservedUsage(freshKeys, prevKeys) {
+    if (!Array.isArray(prevKeys) || !prevKeys.length) return;
+    for (const nk of freshKeys) {
+      const old = prevKeys.find(o => o.id === nk.id);
+      if (!old) continue;
+      nk.quota.usedTokens = Math.max(nk.quota.usedTokens, old.quota.usedTokens);
+      nk.quota.usedRequests = Math.max(nk.quota.usedRequests, old.quota.usedRequests);
+      if (old.lastUsedAt && (!nk.lastUsedAt || old.lastUsedAt > nk.lastUsedAt)) {
+        nk.lastUsedAt = old.lastUsedAt;
+        if (old.lastIp) nk.lastIp = old.lastIp;
+      }
+    }
+  }
+
   /** 落盘：剔除运行时字段（_ 开头） */
   function writeNow() {
     if (!data) return;
@@ -115,14 +173,7 @@ export function createConfigStore(file) {
       const st = fs.statSync(file);
       if (st.mtimeMs !== mtime) {
         const fresh = readDisk();
-        // 以磁盘为准，但用量取两者较大值，避免丢掉刚累计的计数
-        for (const nk of fresh.keys) {
-          const old = data.keys.find(o => o.id === nk.id);
-          if (old) {
-            nk.quota.usedTokens = Math.max(nk.quota.usedTokens, old.quota.usedTokens);
-            nk.quota.usedRequests = Math.max(nk.quota.usedRequests, old.quota.usedRequests);
-          }
-        }
+        mergePreservedUsage(fresh.keys, data.keys);
         data = fresh;
       }
     } catch (e) { if (e.code !== 'ENOENT') throw e; }
@@ -157,14 +208,7 @@ export function createConfigStore(file) {
       const st = fs.statSync(file);
       if (st.mtimeMs === mtime) return false;
       const fresh = readDisk();
-      // 用量取两者较大值：内存里通常更新
-      for (const nk of fresh.keys) {
-        const old = data.keys.find(o => o.id === nk.id);
-        if (old) {
-          nk.quota.usedTokens = Math.max(nk.quota.usedTokens, old.quota.usedTokens);
-          nk.quota.usedRequests = Math.max(nk.quota.usedRequests, old.quota.usedRequests);
-        }
-      }
+      mergePreservedUsage(fresh.keys, data?.keys);
       data = fresh;
       mtime = st.mtimeMs;
       return true;
@@ -187,6 +231,22 @@ export function createConfigStore(file) {
     return { rpm: w.length, tpm: w.reduce((s, e) => s + (e.tokens || 0), 0) };
   }
 
+  /**
+   * 按 rawKey 查 key 记录；常量时间比较，不泄露「匹配到第几个」的计时信息。
+   * 接受三种入参：raw 字符串、带 Bearer 前缀的字符串、或 identify() 返回的 key 记录对象
+   * （记录对象走 .key 再查一次，拿到热加载后的最新记录，避免用过期的内存对象做判断）。
+   */
+  function lookupKey(rawKey) {
+    if (!data) load();
+    if (rawKey && typeof rawKey === 'object') {
+      if (typeof rawKey.key !== 'string') return null;
+      rawKey = rawKey.key;
+    }
+    const key = String(rawKey || '').replace(/^Bearer\s+/i, '').trim();
+    if (!key) return null;
+    return data.keys.find(x => safeCompareKey(x.key, key)) || null;
+  }
+
   /** 请求前检查：返回 { key } 或 { error: {status, message, type, hint} } */
   function identify(rawKey, ip, { management = false } = {}) {
     if (!data) load();
@@ -194,7 +254,7 @@ export function createConfigStore(file) {
     if (!key) {
       return { error: { status: 401, message: 'missing api key', type: 'authentication_error', hint: '请在请求头带 Authorization: Bearer <key>' } };
     }
-    const k = data.keys.find(x => x.key === key);
+    const k = lookupKey(key);
     if (!k) {
       return { error: { status: 401, message: 'invalid api key', type: 'authentication_error', hint: '这个 key 不在 config.json 里' } };
     }
@@ -236,24 +296,82 @@ export function createConfigStore(file) {
     return k.models.includes(model);
   }
 
+  /**
+   * 托管工具 / 网页抓取是否对该 Key 开放（主请求已经过 identify，这里只做按 Key 的能力判定）。
+   * 与 identify 相同的硬性门槛：key 不存在 / 已停用 / 已过期 -> false。
+   * 不计额度、不看 RPM/TPM/配额（请求级限制由 identify 负责）。同步、不抛错。
+   * @param {string|object} x 带 .key / .role 的记录对象（即 req.apiKey，与 modelAllowed 同参）直接使用；
+   *   字符串则按 identify 同样的方式查找（无副作用）
+   * @param {string} [ip] 传了才校验 ipWhitelist（不传 = 沿用主请求 identify 的结论）
+   * @returns {boolean}
+   */
+  function toolAllowed(x, field, ip) {
+    const isRecord = !!x && typeof x === 'object'
+      && (typeof x.key === 'string' || typeof x.role === 'string');
+    const k = isRecord ? x : lookupKey(x);
+    if (!k || k.enabled === false) return false;
+    if (k.expiresAt && Date.now() > k.expiresAt) return false;
+    const wl = Array.isArray(k.ipWhitelist) ? k.ipWhitelist : [];   // legacy 记录对象可能没有该字段
+    if (ip != null && wl.length) {
+      const bare = String(ip).replace(/^::ffff:/, '');
+      if (!wl.includes(bare)) return false;
+    }
+    return effectiveFlag(k, field);
+  }
+
+  /** 该 Key 能否使用代理侧托管工具（未显式设置时：admin 开、inference / 无 role 关） */
+  function hostedToolsAllowed(x, ip) {
+    return toolAllowed(x, 'hostedTools', ip);
+  }
+
+  /** 该 Key 能否使用网页抓取（未显式设置时：admin 开、inference / 无 role 关） */
+  function webFetchAllowed(x, ip) {
+    return toolAllowed(x, 'webFetch', ip);
+  }
+
+  /**
+   * 解析当前内存 data.keys 中对应的最新 key 对象：
+   * 避免长流请求跨越 reloadIfChanged() 后仍操作已脱离 data.keys 的旧引用导致丢账。
+   */
+  function resolveLiveKey(keyOrId) {
+    if (!keyOrId) return null;
+    if (!data) load();
+    if (typeof keyOrId === 'string') {
+      return data.keys.find(x => x.id === keyOrId) || lookupKey(keyOrId);
+    }
+    if (typeof keyOrId === 'object') {
+      if (keyOrId.id) {
+        const hit = data.keys.find(x => x.id === keyOrId.id);
+        if (hit) return hit;
+      }
+      if (typeof keyOrId.key === 'string') return lookupKey(keyOrId.key);
+    }
+    return null;
+  }
+
   /** 请求开始：计入窗口与请求数 */
-  function noteRequest(k, ip) {
+  function noteRequest(keyOrId, ip) {
+    const k = resolveLiveKey(keyOrId);
     if (!k) return;
+    const now = Date.now();
     const w = winOf(k);
-    w.push({ ts: Date.now(), tokens: 0 });
+    w.push({ ts: now, tokens: 0 });
     k.quota.usedRequests++;
-    k.lastUsedAt = Date.now();
+    k.lastUsedAt = now;
     if (ip) k.lastIp = String(ip).replace(/^::ffff:/, '');
     scheduleSave();
   }
 
   /** 请求结束：累计 token（同时记进当前分钟窗口，供 TPM 判定） */
-  function noteTokens(k, tokens) {
-    if (!k || !tokens) return;
+  function noteTokens(keyOrId, tokens) {
+    const n = Number(tokens);
+    if (!Number.isFinite(n) || n <= 0) return;
+    const k = resolveLiveKey(keyOrId);
+    if (!k) return;
     const w = winOf(k);
-    if (w.length) w[w.length - 1].tokens += tokens;
-    else w.push({ ts: Date.now(), tokens });
-    k.quota.usedTokens += tokens;
+    if (w.length) w[w.length - 1].tokens += n;
+    else w.push({ ts: Date.now(), tokens: n });
+    k.quota.usedTokens += n;
     scheduleSave();
   }
 
@@ -263,6 +381,9 @@ export function createConfigStore(file) {
     return data.keys.map(({key, ...k}) => ({
       ...k,
       key_masked: maskKey(key),
+      // 托管工具 / 网页抓取的有效权限（显式布尔优先，否则按 role 推导）
+      hostedTools: effectiveFlag(k, 'hostedTools'),
+      webFetch: effectiveFlag(k, 'webFetch'),
       // 运行时状态
       rpm_current: windowStats(k).rpm,
       tpm_current: windowStats(k).tpm,
@@ -307,6 +428,9 @@ export function createConfigStore(file) {
     if (patch.tpm !== undefined) k.tpm = +patch.tpm || 0;
     if (patch.models !== undefined) k.models = Array.isArray(patch.models) ? patch.models : [];
     if (patch.ipWhitelist !== undefined) k.ipWhitelist = Array.isArray(patch.ipWhitelist) ? patch.ipWhitelist : [];
+    // 托管工具 / 网页抓取开关：只接受布尔，其它类型忽略（保持 undefined = 按 role 推导）
+    if (typeof patch.hostedTools === 'boolean') k.hostedTools = patch.hostedTools;
+    if (typeof patch.webFetch === 'boolean') k.webFetch = patch.webFetch;
     writeNow();
     return k;
   }
@@ -355,6 +479,8 @@ export function createConfigStore(file) {
     for (const [k, v] of Object.entries(patch)) {
       if (v !== undefined) data.settings[k] = v;
     }
+    if (data.settings.tools !== undefined) data.settings.tools = normalizeTools(data.settings.tools);
+    if (data.settings.upstreamProxy !== undefined) data.settings.upstreamProxy = normalizeProxyConfig(data.settings.upstreamProxy);
     writeNow();
     return data.settings;
   }
@@ -367,6 +493,7 @@ export function createConfigStore(file) {
   return {
     load, reloadIfChanged, save: writeNow,
     identify, modelAllowed, noteRequest, noteTokens,
+    hostedToolsAllowed, webFetchAllowed,
     list, get, create, update, remove, resetUsage,
     serverConfig, updateServer, settings, updateSettings, keyCount,
     wasCreated: () => created,
@@ -383,7 +510,17 @@ export function maskKey(k) {
 // Public projection; never spread the settings object into an HTTP response.
 export function publicSettings(settings = {}) {
   const price = Number(settings.pricePerMillionTokens);
+  // 只投影 allowedFetchHosts；settings.tools 里的 mcpServers 等可能带凭据，绝不整体外发
+  const hosts = Array.isArray(settings?.tools?.allowedFetchHosts)
+    ? settings.tools.allowedFetchHosts.filter(h => typeof h === 'string')
+    : null;
+  const proxyCfg = normalizeProxyConfig(settings.upstreamProxy);
   return {
     price_per_million_tokens: Number.isFinite(price) && price >= 0 ? price : 0,
+    upstream_proxy: {
+      ...proxyCfg,
+      url: redactProxyUrl(proxyCfg.url),
+    },
+    ...(hosts ? { tools: { allowedFetchHosts: hosts } } : {}),
   };
 }

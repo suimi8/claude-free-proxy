@@ -14,6 +14,18 @@ import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
 import { spawn, execSync, execFileSync } from 'node:child_process';
+import { fetch as undiciFetch } from 'undici';
+import { getSharedDispatcher, resolveProxyDetails, redactProxyUrl } from './network-optimizer.mjs';
+
+function browserProxyArgs() {
+  const info = resolveProxyDetails();
+  if (info.mode === 'direct') return ['--no-proxy-server'];
+  if (typeof info.url === 'string' && info.url && (info.mode === 'custom' || info.source === 'env')) {
+    const clean = redactProxyUrl(info.url);
+    if (clean) return [`--proxy-server=${clean}`];
+  }
+  return [];
+}
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
@@ -55,8 +67,8 @@ export function activateBrowserWindow(pid) {
       $sig = '[DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);'
       $type = Add-Type -MemberDefinition $sig -Name NativeAct -Namespace Win32 -PassThru -ErrorAction SilentlyContinue
       foreach ($p in $procs) {
-        [Native.NativeAct]::ShowWindowAsync($p.MainWindowHandle, 9)
-        [Native.NativeAct]::SetForegroundWindow($p.MainWindowHandle)
+        [Win32.NativeAct]::ShowWindowAsync($p.MainWindowHandle, 9) | Out-Null
+        [Win32.NativeAct]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
       }
     }
   `;
@@ -235,7 +247,7 @@ export class CDP {
     await new Promise((resolve, reject) => {
       const t = setTimeout(() => reject(new Error('CDP 连接超时')), 8000);
       ws.addEventListener('open', () => { clearTimeout(t); resolve(); }, { once: true });
-      ws.addEventListener('error', () => { clearTimeout(t); reject(new Error('CDP 连接失败（检查 --remote-allow-origins）')); }, { once: true });
+      ws.addEventListener('error', () => { clearTimeout(t); reject(new Error('CDP 连接失败（调试端口拒绝 WebSocket 连接）')); }, { once: true });
     });
     return new CDP(ws);
   }
@@ -293,17 +305,20 @@ export async function readCookies(flow) {
 
 /** 用新捕获的 cookie 和 ua 验证登录态并获取组织信息 */
 export async function validateLogin({ cookie, ua, base = 'https://claude.ai' }) {
+  const cleanBase = String(base || 'https://claude.ai').replace(/\/+$/, '');
+  const dispatcher = getSharedDispatcher();
   const headers = {
     cookie,
     'user-agent': ua,
     accept: 'application/json',
-    origin: base,
-    referer: base + '/',
+    origin: cleanBase,
+    referer: cleanBase + '/',
   };
 
   let email = '';
   try {
-    const bootR = await fetch(`${base}/api/bootstrap`, {
+    const bootR = await undiciFetch(`${cleanBase}/api/bootstrap`, {
+      dispatcher,
       headers,
       signal: AbortSignal.timeout(10000),
     });
@@ -315,7 +330,8 @@ export async function validateLogin({ cookie, ua, base = 'https://claude.ai' }) 
     }
   } catch {}
 
-  const r = await fetch(`${base}/api/organizations`, {
+  const r = await undiciFetch(`${cleanBase}/api/organizations`, {
+    dispatcher,
     headers,
     signal: AbortSignal.timeout(15000),
   });
@@ -365,6 +381,7 @@ export function createCfVerifyManager(opts) {
   sweepStaleProfiles();
 
   const flows = new Map();
+  const MAX_FLOW_HISTORY = 100;
   let active = null;
   const LIVE = new Set(['starting', 'waiting', 'capturing']);
 
@@ -453,6 +470,9 @@ export function createCfVerifyManager(opts) {
       PROFILES_IN_USE.add(f.profile);
 
       const target = typeof webUrl === 'function' ? webUrl() : webUrl;
+      const targetOrigin = (() => {
+        try { return new URL(target).origin; } catch { return 'https://claude.ai'; }
+      })();
       const rnd = (n) => Math.floor(Math.random() * n);
       const pick = (arr) => arr[rnd(arr.length)];
       const SIZES = [[1366, 768], [1440, 900], [1536, 864], [1600, 900], [1680, 1050], [1920, 1080], [1280, 800], [1856, 1044]];
@@ -466,13 +486,16 @@ export function createCfVerifyManager(opts) {
         `--remote-debugging-port=${f.port}`,
         `--user-data-dir=${f.profile}`,
         '--incognito',
-        '--remote-allow-origins=*',
+        // 不加 --remote-allow-origins=*：CDP 用 Node 全局 WebSocket（undici）连接，握手不带 Origin 头，
+        // Chrome 111+ 的来源限制只拦「带 Origin 且不在白名单」的连接，无 Origin 的照常放行；
+        // 而 =* 会让任意网页都能连上本机调试端口。
         '--no-first-run',
         '--no-default-browser-check',
         '--disable-features=Translate,OptimizationHints',
         '--disable-infobars',
         `--window-size=${fsize[0]},${fsize[1]}`,
         `--accept-lang=${flang}`,
+        ...browserProxyArgs(),
         '--new-window',
         target,
       ];
@@ -571,7 +594,7 @@ export function createCfVerifyManager(opts) {
           f.message = '✅ 检测到新 cf_clearance，正在校验登录态并写回账号池…';
           const cookie = cookies.map(c => `${c.name}=${c.value}`).join('; ');
           const ua = f.ua || DEFAULT_UA;
-          const info = await validateLogin({ cookie, ua, base: 'https://claude.ai' });
+          const info = await validateLogin({ cookie, ua, base: targetOrigin });
           const account = await onCapture({
             accountId: f.accountId,
             cookie,
@@ -638,6 +661,12 @@ export function createCfVerifyManager(opts) {
       expiresAt: Date.now() + timeoutMs,
     };
     flows.set(f.id, f);
+    if (flows.size > MAX_FLOW_HISTORY) {
+      for (const [fid, old] of flows) {
+        if (flows.size <= MAX_FLOW_HISTORY) break;
+        if (!LIVE.has(old.state) && old !== active) flows.delete(fid);
+      }
+    }
     active = f;
     return f;
   }
@@ -754,12 +783,13 @@ export async function openClaudeWebBrowser({ sessionKey, org = '', cookie = '', 
   const args = [
     `--remote-debugging-port=${port}`,
     `--user-data-dir=${profile}`,
-    '--remote-allow-origins=*',
+    // 同上：Node 全局 WebSocket 握手不带 Origin 头，无需 --remote-allow-origins
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-features=msStartupBoost,Translate,OptimizationHints',
     '--disable-background-mode',
     '--disable-backgrounding-occluded-windows',
+    ...browserProxyArgs(),
     '--new-window',
     'about:blank',
   ];

@@ -24,6 +24,8 @@ npm run doctor -- 8787
 
 看到 `Gateway ready on 8787` 即可打开 `http://127.0.0.1:8787`。首次启动会在私有 `config.json` 的 `keys` 数组中生成两个 Key。用 `role: "admin"` 对应的 Key 登录 WebUI，在「账号池」中添加你有权使用的会话。给 DSH 等客户端填写 `role: "inference"` 对应的 Key。
 
+**Key 的接口权限。** 每个 Key 可单独设置 `hostedTools`（代理侧托管工具：MCP / skills / `tool_search`）与 `webFetch`（`/v1/tools/fetch` 网页抓取）。缺省时 admin 角色开启、inference 角色关闭；可在 WebUI 的「API Keys」里勾选，或直接在 `config.json` 的 key 条目写 `"hostedTools": true` / `"webFetch": true`。`settings.tools.allowedFetchHosts` 可限定允许抓取的域名（小写 hostname，不填则不限制）。旧的 `LOCAL_API_KEY` 环境变量模式沿用升级前行为，如需按 Key 控制请改用 `config.json` 的 keys。
+
 | 检查 | 所需凭据 | 能确认什么 |
 | --- | --- | --- |
 | `GET /readyz` | 无 | 当前地址有网关响应。预期为 HTTP 200，并带有 `X-Gateway-Service: claude-desktop-proxy`。账号池为空时也可检查 |
@@ -55,7 +57,7 @@ docker run -d --name claude-free-proxy --restart unless-stopped \
 
 ## 版本与更新
 
-当前正式版为 **v0.5.6**。WebUI 顶栏显示当前版本和 GitHub 仓库入口。点击版本号可查看发布说明、作者主页和检查时间。网关在启动后检查正式 Release，此后每六小时检查一次。管理员可以手动检查或点击「立即更新」。
+当前正式版为 **v0.5.6**。WebUI 顶栏显示当前版本和 GitHub 仓库入口。点击版本号可查看发布说明、作者主页和检查时间。网关在启动后检查正式 Release，此后每六小时检查一次。管理员可以手动检查或点击「立即更新」。热更新切换时旧进程退出后新进程才监听，存在约 1-3 秒不可用窗口，并非零中断；若更新变更了启动器（`serve.mjs`）或运行依赖，需下载完整发布包手动升级，界面会明确提示。
 
 用 `npm start`、`start.cmd` 或 Compose 启动时可安装热更新。网关先核对发布附件的 SHA-256，再等待在途请求结束，随后短暂切换进程。新版通过就绪检查后才记为当前版本，启动失败会回到上一版。数据目录保存生效版本。运行依赖、启动器变化或本地代码与新版发生冲突时，界面会提示使用完整发布包。
 
@@ -74,6 +76,8 @@ docker run -d --name claude-free-proxy --restart unless-stopped \
 | OpenAI Chat 兼容客户端、DSH `openai-completions` | `http://127.0.0.1:8787/v1` | `POST /v1/chat/completions` |
 | OpenAI Responses 兼容客户端 | `http://127.0.0.1:8787/v1` | `POST /v1/responses` |
 | DSH `anthropic-messages` | `http://127.0.0.1:8787` | `POST /v1/messages`。DSH 会追加 `/v1/messages` |
+
+**接口能力。** `/v1/messages` 与 `/v1/chat/completions`、`/v1/responses` 一样支持托管工具（MCP / skills），是否启用取决于调用 Key 的 `hostedTools` 开关。
 
 **选择模型。** 将调用 Key 放入当前终端的 `PROXY_API_KEY` 环境变量。用下面的命令查询模型，从返回的 `data[].id` 中选取该 Key 获准使用的模型，并填入客户端。
 
@@ -149,7 +153,7 @@ for chunk in response:
 ### `pi-ai stream idle timeout` 或 `upstream stopped making progress`
 
 - `重试延迟：500 毫秒` 表示客户端计划多久后再试。`pi-ai stream idle timeout after 300000ms` 表示客户端的五分钟空闲计时器已到期。记录报错时间，对照 WebUI 中该请求的耗时与状态。
-- 遇到 `upstream stopped making progress` 时，检查错误中的 `phase` 和 `timeout_ms`。普通阶段默认允许 120 秒没有协议进展。收到思考块或思考摘要后，网关默认允许 360 秒，直到收到非空正文、工具调用或结束原因。心跳只表示连接活动。`last_byte_age_ms` 给出距最近收到上游数据的毫秒数。显式设置 `SSE_IDLE_TIMEOUT_MS` 会覆盖两种默认值，可用 `SSE_THINKING_IDLE_TIMEOUT_MS` 单独指定思考阶段的上限（毫秒）。
+- 遇到 `upstream stopped making progress` 时，检查错误中的 `phase` 和 `timeout_ms`。普通阶段默认允许 180 秒没有协议进展。收到思考块或思考摘要后，网关默认允许 600 秒，直到收到非空正文、工具调用或结束原因。心跳只表示连接活动。`last_byte_age_ms` 给出距最近收到上游数据的毫秒数。显式设置 `SSE_IDLE_TIMEOUT_MS` 会覆盖两种默认值，可用 `SSE_THINKING_IDLE_TIMEOUT_MS` 单独指定思考阶段的上限（毫秒）。
 
 ### `transport interrupted`、工具参数缺失或命令出现在正文
 
@@ -159,7 +163,7 @@ for chunk in response:
 
 `transport interrupted` 表示网关在收到完整的上游结束事件前丢失了数据流。流式请求可能已经返回 HTTP 200，仍需读取末尾的 Chat `error`、Responses `response.failed` 或 Messages `error` 事件。
 
-遇到 `invalid tool delta` 或 `tool stop without a tool block` 时，检查客户端发送的工具名、参数声明和返回的错误。网关交付工具调用前会校验工具块、JSON 对象和声明的必填参数。正文里出现 `[TOOL_CALL …]` 或 `<function_calls>` 只说明收到了这些文字。涉及写文件、运行命令等操作时，先核对实际结果，再决定是否重试。
+遇到 `invalid tool delta` 时，检查客户端发送的工具名、参数声明和返回的错误。网关交付工具调用前会校验工具块、JSON 对象和声明的必填参数。正文里出现 `[TOOL_CALL …]`、`<function_calls>` 等标记时，只有其中工具名已在本请求的 tools 中声明才会被转换为工具调用；未声明的工具名不会下发，原样作为正文。涉及写文件、运行命令等操作时，先核对实际结果，再决定是否重试。
 
 ### `429 no eligible account available`
 
@@ -172,6 +176,10 @@ for chunk in response:
 - **容器迁移。** 旧部署若使用单文件挂载，先备份，再把实际配置文件及需要的日志恢复到 `/app/data` 对应的命名卷或私有绑定目录，并确保容器内 `node` 用户可读写。保留原数据卷直至核对账号和日志完成。
 - **程序打包。** `npm run pack:release` 按发布清单生成程序归档。迁移时另行备份私有数据，在新机器解包后运行 `npm ci`。
 
+## Magpie 插件
+
+仓库内附带了 [magpie](https://github.com/yetone/magpie) 的 provider 插件 [magpie-plugin/](magpie-plugin/README.md)（`magpie-claude-free-web`），可直接把 Claude Desktop 免费网页会话接入 magpie 网关，无需独立 HTTP 端口；支持多账号 failover、5h/7d 用量探测、代理侧 MCP/skills 托管工具与批量导入现有 `accounts.json`。详见 [magpie-plugin/README.md](magpie-plugin/README.md)。
+
 ## 项目结构
 
 | 路径 | 用途 |
@@ -180,5 +188,6 @@ for chunk in response:
 | `src/accounts.mjs`、`src/config.mjs` | 账号池、服务配置及 Key 权限 |
 | `web/webui.html` | 管理控制台 |
 | `config/*.example.json` | 配置示例 |
+| `magpie-plugin/` | [magpie](https://github.com/yetone/magpie) provider 插件（零运行时依赖） |
 
 提交 Issue 时请提供接口、错误类型和时间，并移除 Key、Cookie、账号标识及对话正文。请使用获准的会话，遵守上游服务条款。本项目采用 [MIT License](LICENSE)。

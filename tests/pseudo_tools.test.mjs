@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { extractPseudoToolCalls, findToolCallTrigger } from '../src/openai-proxy.mjs';
 import { validatedEvents } from '../src/upstream-events.mjs';
+import { renderPrompt } from '../src/prompt-renderer.mjs';
 
 test('validatedEvents does not crash on stop_reason tool_use without held block', async () => {
   const sseLines = [
@@ -706,4 +707,99 @@ test('Anthropic Messages SSE streaming simulation with intercepted XML tool call
   assert.equal(parsed.workdir, 'D:\\Desktop');
 
   assert.equal(msgDelta.delta.stop_reason, 'tool_use');
+});
+
+test('renderPrompt includes absent sandbox tool ban, mapping hints, and Codex exact bash_tool check', () => {
+  const ccTools = [
+    { name: 'Edit', input_schema: { type: 'object', properties: { file_path: { type: 'string' }, old_string: { type: 'string' }, new_string: { type: 'string' } }, required: ['file_path', 'old_string', 'new_string'] } },
+    { name: 'Read', input_schema: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] } },
+    { name: 'Write', input_schema: { type: 'object', properties: { file_path: { type: 'string' }, content: { type: 'string' } }, required: ['file_path', 'content'] } },
+    { name: 'Bash', input_schema: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } },
+  ];
+  const ccPrompt = renderPrompt({ tools: ccTools, messages: [{ role: 'user', content: 'hi' }] });
+  assert.ok(ccPrompt.includes('"str_replace"'));
+  assert.ok(ccPrompt.includes('use "Edit" instead of "str_replace"'));
+  assert.ok(ccPrompt.includes('use "Read" instead of "view"'));
+  assert.ok(ccPrompt.includes('use "Write" instead of "create_file"'));
+  assert.ok(ccPrompt.includes('use "Bash" instead of "bash_tool"'));
+  assert.ok(ccPrompt.includes('Declared tools: Edit, Read, Write, Bash.'));
+
+  const codexPrompt = renderPrompt({
+    tools: [{ name: 'bash_tool', input_schema: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } }],
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  assert.ok(!/Internal web\/container sandbox tools \([^)]*"bash_tool"[^)]*\) do NOT exist/.test(codexPrompt));
+});
+
+test('validatedEvents translates str_replace/view/create_file/bash_tool and respects exact precedence & fallback', async () => {
+  const ccTools = [
+    { name: 'Edit', input_schema: { type: 'object', properties: { file_path: { type: 'string' }, old_string: { type: 'string' }, new_string: { type: 'string' } }, required: ['file_path', 'old_string', 'new_string'] } },
+    { name: 'Read', input_schema: { type: 'object', properties: { file_path: { type: 'string' }, offset: { type: 'integer' }, limit: { type: 'integer' } }, required: ['file_path'] } },
+    { name: 'Write', input_schema: { type: 'object', properties: { file_path: { type: 'string' }, content: { type: 'string' } }, required: ['file_path', 'content'] } },
+    { name: 'Bash', input_schema: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } },
+  ];
+  const makeStream = (evs) => new ReadableStream({
+    start(c) {
+      c.enqueue(new TextEncoder().encode(evs.map((e) => `data: ${JSON.stringify(e)}\n\n`).join('')));
+      c.close();
+    },
+  });
+  const collect = async (evs, decl) => {
+    const out = [];
+    for await (const e of validatedEvents(makeStream(evs), decl)) out.push(e);
+    return out;
+  };
+
+  // Translation of all 4 sandbox aliases
+  const out = await collect([
+    { type: 'message_start', message: { id: 'msg_sb1', role: 'assistant' } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu1', name: 'functions.str_replace', input: {} } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"path":"a.js","old_str":"x","new_str":"y"}' } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'tu2', name: 'view', input: {} } },
+    { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"path":"a.js","view_range":[2,-1]}' } },
+    { type: 'content_block_stop', index: 1 },
+    { type: 'content_block_start', index: 2, content_block: { type: 'tool_use', id: 'tu3', name: 'create_file', input: {} } },
+    { type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: '{"path":"b.js","file_text":""}' } },
+    { type: 'content_block_stop', index: 2 },
+    { type: 'content_block_start', index: 3, content_block: { type: 'tool_use', id: 'tu4', name: 'bash_tool', input: {} } },
+    { type: 'content_block_delta', index: 3, delta: { type: 'input_json_delta', partial_json: '{"command":"pwd"}' } },
+    { type: 'content_block_stop', index: 3 },
+    { type: 'message_delta', delta: { stop_reason: 'tool_use' } },
+    { type: 'message_stop' },
+  ], ccTools);
+  assert.deepEqual(out.filter((e) => e.type === 'content_block_start').map((e) => e.content_block.name), ['Edit', 'Read', 'Write', 'Bash']);
+  const deltas = out.filter((e) => e.type === 'content_block_delta').map((e) => JSON.parse(e.delta.partial_json));
+  assert.deepEqual(deltas[0], { file_path: 'a.js', old_string: 'x', new_string: 'y' });
+  assert.deepEqual(deltas[1], { file_path: 'a.js', offset: 2 });
+  assert.deepEqual(deltas[2], { file_path: 'b.js', content: '' });
+  assert.deepEqual(deltas[3], { command: 'pwd' });
+
+  // Exact-declared bash_tool takes precedence over Bash
+  const codexTools = [
+    { name: 'Bash', input_schema: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } },
+    { name: 'bash_tool', input_schema: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } },
+  ];
+  const exactOut = await collect([
+    { type: 'message_start', message: { id: 'msg_sb2', role: 'assistant' } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu5', name: 'bash_tool', input: {} } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"command":"ls"}' } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: 'tool_use' } },
+    { type: 'message_stop' },
+  ], codexTools);
+  assert.equal(exactOut.find((e) => e.type === 'content_block_start').content_block.name, 'bash_tool');
+
+  // Incompatible schema / PowerShell fallback
+  const psTools = [{ name: 'PowerShell', input_schema: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } }];
+  const psOut = await collect([
+    { type: 'message_start', message: { id: 'msg_sb3', role: 'assistant' } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu6', name: 'bash_tool', input: {} } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"command":"ls"}' } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: 'tool_use' } },
+    { type: 'message_stop' },
+  ], psTools);
+  assert.equal(psOut.some((e) => e.content_block?.type === 'tool_use'), false);
+  assert.ok(psOut.find((e) => e.type === 'content_block_delta').delta.text.includes('PowerShell'));
 });

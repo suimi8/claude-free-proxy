@@ -7,11 +7,29 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATA } from './paths.mjs';
+import { maskLabel } from './usage-log.mjs';
 const LOG_DIR = path.join(DATA, 'logs');
 const LOG_FILE = path.join(LOG_DIR, 'operations.jsonl');
 
 const MAX_MEMORY_LOGS = 5000;
+// 单文件超过 10MB 轮转，最多保留 3 个历史文件（.1 / .2 / .3）
+const MAX_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_ROTATED = 3;
 const memoryLogs = [];
+// 仅在串行异步队列（以及启动初始化）内读写的落盘字节数，避免并发竞态
+let diskBytes = 0;
+let writeQueue = Promise.resolve();
+
+function getMaxFileBytes() {
+  const n = Number(process.env.OPERATION_LOG_MAX_BYTES);
+  return Number.isFinite(n) && n > 0 ? n : MAX_FILE_BYTES;
+}
+
+function enqueueOp(task) {
+  const next = writeQueue.then(task, task);
+  writeQueue = next.catch(() => {});
+  return next;
+}
 
 function ensureLogDir() {
   try {
@@ -19,6 +37,66 @@ function ensureLogDir() {
       fs.mkdirSync(LOG_DIR, { recursive: true });
     }
   } catch {}
+}
+
+async function ensureLogDirAsync() {
+  await fs.promises.mkdir(LOG_DIR, { recursive: true });
+}
+
+function fileSize() {
+  try { return fs.statSync(LOG_FILE).size; } catch { return 0; }
+}
+
+async function fileSizeAsync() {
+  try { return (await fs.promises.stat(LOG_FILE)).size; } catch { return 0; }
+}
+
+// 启动时同步轮转检查（.2 -> .3、.1 -> .2、主文件 -> .1）
+function rotateSync() {
+  try {
+    for (let i = MAX_ROTATED; i >= 1; i--) {
+      const from = i === 1 ? LOG_FILE : `${LOG_FILE}.${i - 1}`;
+      const to = `${LOG_FILE}.${i}`;
+      if (i === MAX_ROTATED) { try { fs.unlinkSync(to); } catch (e) { if (e.code !== 'ENOENT') throw e; } }
+      try { fs.renameSync(from, to); }
+      catch (e) { if (e.code !== 'ENOENT') throw e; }
+    }
+    diskBytes = 0;
+  } catch (err) {
+    console.warn(`[operation-log] 轮转失败: ${err.code || err.message}`);
+    diskBytes = fileSize();
+  }
+}
+
+function checkRotationSync() {
+  const size = fileSize();
+  if (size >= getMaxFileBytes()) rotateSync();
+  else diskBytes = size;
+}
+
+async function rotateAsync() {
+  try {
+    for (let i = MAX_ROTATED; i >= 1; i--) {
+      const from = i === 1 ? LOG_FILE : `${LOG_FILE}.${i - 1}`;
+      const to = `${LOG_FILE}.${i}`;
+      if (i === MAX_ROTATED) {
+        try { await fs.promises.unlink(to); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+      }
+      try { await fs.promises.rename(from, to); }
+      catch (e) { if (e.code !== 'ENOENT') throw e; }
+    }
+    diskBytes = 0;
+  } catch (err) {
+    console.warn(`[operation-log] 轮转失败: ${err.code || err.message}`);
+    diskBytes = await fileSizeAsync();
+  }
+}
+
+async function checkRotationAsync() {
+  const maxBytes = getMaxFileBytes();
+  const size = await fileSizeAsync();
+  if (size >= maxBytes) await rotateAsync();
+  else diskBytes = size;
 }
 
 function formatTime(d = new Date()) {
@@ -52,6 +130,8 @@ function loadHistory() {
 }
 
 loadHistory();
+// 启动时确认一次主文件大小
+checkRotationSync();
 
 /**
  * 记录一条操作日志
@@ -80,7 +160,8 @@ export function logOperation({
     time: formatTime(now),
     category: String(category).trim(),
     action: String(action).trim(),
-    target: String(target || '-').trim(),
+    // 账号邮箱只留打码形式，'all' / 密钥 id 等非邮箱标识原样记录
+    target: maskLabel(String(target || '-').trim(), true),
     status: status === 'failed' ? 'failed' : 'success',
     detail: String(detail || '').trim(),
     ip: String(ip || '').replace(/^::ffff:/, ''),
@@ -92,11 +173,21 @@ export function logOperation({
     memoryLogs.shift();
   }
 
-  // 异步追加落盘
-  try {
-    ensureLogDir();
-    fs.appendFile(LOG_FILE, JSON.stringify(record) + '\n', 'utf8', () => {});
-  } catch {}
+  // 通过单一串行异步队列协调 append 与 rotate，消除并发竞态
+  const line = JSON.stringify(record) + '\n';
+  const bytes = Buffer.byteLength(line);
+  enqueueOp(async () => {
+    try {
+      await ensureLogDirAsync();
+      const maxBytes = getMaxFileBytes();
+      if (diskBytes >= maxBytes) await checkRotationAsync();
+      await fs.promises.appendFile(LOG_FILE, line, 'utf8');
+      diskBytes += bytes;
+      if (diskBytes >= maxBytes) await checkRotationAsync();
+    } catch (err) {
+      console.error('[operations] write failed:', err.code || err.message);
+    }
+  });
 
   return record;
 }
@@ -178,16 +269,26 @@ export function getOperationStats() {
 }
 
 /**
- * 清空操作日志
+ * 清空操作日志（加入同一串行异步队列，避免与在途 append/rotate 冲突）
  */
 export function clearOperations() {
   memoryLogs.length = 0;
-  try {
-    ensureLogDir();
-    fs.writeFileSync(LOG_FILE, '', 'utf8');
-    return true;
-  } catch (err) {
-    console.warn(`[operation-log] 清空失败: ${err.message}`);
-    return false;
-  }
+  enqueueOp(async () => {
+    try {
+      await ensureLogDirAsync();
+      await fs.promises.writeFile(LOG_FILE, '', 'utf8');
+      diskBytes = 0;
+    } catch (err) {
+      console.warn(`[operation-log] 清空失败: ${err.message}`);
+    }
+  });
+  return true;
+}
+
+/**
+ * 等待所有已排队的异步落盘与轮转操作完成
+ * @returns {Promise<void>}
+ */
+export function flushOperations() {
+  return writeQueue;
 }

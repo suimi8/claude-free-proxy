@@ -21,6 +21,9 @@
  *   其他                   未知链接，谨慎操作                   (warn)
  */
 
+import { fetch as undiciFetch } from 'undici';
+import { getSharedDispatcher } from './network-optimizer.mjs';
+
 const STATUS_MAP = {
   not_required: { key: 'not_required', label: '无需 KYC', tone: 'ok', explanation: '升级无需身份验证，可直接升级。' },
   pending: { key: 'pending', label: '审核中', tone: 'warn', explanation: '需要完成 KYC，或正在审核中。' },
@@ -125,7 +128,7 @@ async function fetchJson(url, headers, timeoutMs) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { method: 'GET', headers, signal: ctrl.signal });
+    const res = await undiciFetch(url, { dispatcher: getSharedDispatcher(), method: 'GET', headers, signal: ctrl.signal });
     const text = await res.text();
     let data = null, isJson = false;
     try { data = JSON.parse(text); isJson = true; } catch { /* noop */ }

@@ -46,6 +46,10 @@
   .tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 14px; }
   .tile { background: var(--card); border: 1px solid var(--line); border-radius: var(--r);
     padding: 12px 16px; box-shadow: var(--shadow); }
+  button.tile { text-align: left; }
+  button.tile > span:not([hidden]) { display: block; }
+  button.tile:hover, button.tile[aria-pressed="true"] { border-color: var(--blue); }
+  button.tile:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
   .tile .k { color: var(--sub); font-size: 12px; }
   .tile .v { font-size: 22px; font-weight: 700; margin-top: 2px; }
   .tile .v small { font-size: 12px; color: var(--sub); font-weight: 500; }
@@ -322,11 +326,14 @@
 
   <div id="viewPool">
   <div class="tiles">
-    <div class="tile"><div class="k">账号总数</div><div class="v" id="tTotal">–</div></div>
-    <div class="tile"><div class="k">当前可用</div><div class="v" id="tEligible">–</div></div>
-    <div class="tile" title="上游明确返回了 5 小时/7 天配额重置时间戳（resetsAt）的账号，窗口到期自动回池"><div class="k">429 额度耗尽池</div><div class="v" id="tExhausted">–</div></div>
-    <div class="tile" title="瞬时频控、并发冲突或网络抖动导致的短时冷却账号（非配额用尽），可点击右上角「⏱ 清空所有冷却」立即复原"><div class="k">冷却 / 停用</div><div class="v" id="tCool">–</div></div>
-    <div class="tile"><div class="k">在途请求</div><div class="v" id="tFly">–</div></div>
+    <button type="button" class="tile" data-view="all" aria-controls="grid" aria-pressed="false"><span class="k">账号总数</span><span class="v" id="tTotal">–</span></button>
+    <button type="button" class="tile" data-view="available" aria-controls="grid" aria-pressed="true" title="当前可参与正常调度的账号；不保证上游一定接受每条请求">
+      <span class="k">当前可用</span><span class="v" id="tEligible">–</span>
+      <span class="hsub" id="tCandidates" hidden></span>
+    </button>
+    <button type="button" class="tile" data-view="exhausted" aria-controls="grid" aria-pressed="false" title="【429 配额耗尽】上游明确返回了 5h/7d 配额重置时间戳（resetsAt），本周期额度确实用完，到期自动回池；不同于边缘/并发瞬时 429 退避（账号仍有额度）"><span class="k">429 额度耗尽池</span><span class="v" id="tExhausted">–</span></button>
+    <button type="button" class="tile" data-view="inactive" aria-controls="grid" aria-pressed="false" title="【瞬时冷却 / 停用】含并发/边缘瞬时限流冷却（账号仍有额度，通常数秒~数分钟自动恢复）与手动停用账号；不含全池退避和 429 配额耗尽"><span class="k">冷却 / 停用</span><span class="v" id="tCool">–</span></button>
+    <button type="button" class="tile" data-view="inflight" aria-controls="grid" aria-pressed="false"><span class="k">在途请求</span><span class="v" id="tFly">–</span></button>
   </div>
 
   <div class="strip">
@@ -338,7 +345,16 @@
   </div>
 
   <div class="bar">
-    <div class="search"><input id="search" placeholder="搜索备注 / org / sessionKey"></div>
+    <select class="btn" id="poolView" aria-label="账号池筛选">
+      <option value="available">可用池</option>
+      <option value="unavailable">暂不可用</option>
+      <option value="exhausted">429 额度耗尽</option>
+      <option value="inactive">冷却 / 停用</option>
+      <option value="invalid">会话失效</option>
+      <option value="inflight">有在途请求的账号</option>
+      <option value="all">全部账号</option>
+    </select>
+    <div class="search"><input id="search" placeholder="搜索备注 / org"></div>
     <button class="btn" id="btnAdd">✎ 手动输入</button>
     <button class="btn" id="btnRefresh">⟳ 刷新</button>
     <button class="btn" id="btnQuotaAll" title="对所有账号主动查一次额度（每个账号消耗 1 条最小消息）">📊 刷新全部额度</button>
@@ -352,6 +368,7 @@
       <select id="cfgStrategy">
         <option value="round-robin">round-robin（严格轮询）</option>
         <option value="least-loaded">least-loaded（最闲优先）</option>
+        <option value="optimal">optimal（综合健康评分）</option>
       </select>
       <label>并发/账号</label><input type="number" id="cfgConc" min="1" max="32">
       <label>额度阈值</label><input type="number" id="cfgThr" min="0" max="99" step="1">%
@@ -363,8 +380,15 @@
   <div class="selectbar">
     <label><input type="checkbox" id="selAll"> 全选本页</label>
     <span id="selInfo" class="hsub"></span>
+    <label class="hsub" style="margin-left:8px">🧪 测活模型
+      <select id="testModelSel" style="padding:2px 6px;border-radius:6px;border:1px solid var(--bd);font-size:12px">
+        <option value="claude-sonnet-5-5">claude-sonnet-5-5（主模型）</option>
+        <option value="claude-haiku-5-5">claude-haiku-5-5（轻量模型）</option>
+      </select>
+    </label>
     <div class="grow"></div>
-    <button class="btn sm" id="btnClearAllCd" title="一键重置所有账号的冷却与连续失败计数">⏱ 清空所有冷却</button>
+    <button class="btn sm" id="btnClearAllCd" title="一键重置所有账号的冷却、429 耗尽、失效标记与连续失败计数">⏱ 清空所有冷却</button>
+    <button class="btn sm" id="btnEnableSel" style="display:none">▶ 启用所选</button>
     <button class="btn sm danger" id="btnDelSel" style="display:none">🗑 删除所选</button>
   </div>
 
@@ -477,7 +501,7 @@
       </div>
       <div class="tblwrap">
         <table class="tbl"><thead><tr>
-          <th>名称</th><th>权限角色</th><th>Key</th><th>状态</th><th>额度 / 已用</th><th>到期</th>
+          <th>名称</th><th>权限角色</th><th>权限</th><th>Key</th><th>状态</th><th>额度 / 已用</th><th>到期</th>
           <th>模型范围</th><th>RPM / TPM</th><th>IP 白名单</th><th>操作</th>
         </tr></thead><tbody id="kRows"></tbody></table>
       </div>
@@ -501,6 +525,7 @@
           <label>轮询策略 (Strategy)</label>
           <select id="cfgFullStrategy">
             <option value="least-loaded">least-loaded（最闲优先 - 推荐，按 5h 用量自动均衡）</option>
+            <option value="optimal">optimal（综合健康评分 - 兼顾会话粘性、额度、并发与限流回避）</option>
             <option value="round-robin">round-robin（严格轮询 - 账号依次平均分配）</option>
           </select>
           <div class="tip">优先推荐 <b>least-loaded</b>，将新请求分给当前 5 小时窗口用量最低的账号，最大化利用多账号额度。</div>
@@ -547,6 +572,12 @@
             <span style="font-weight:600;color:var(--sub)">秒</span>
           </div>
           <div class="tip">当所有账号都在冷却或并发满载时，请求在反代内部排队等待账号释放的最大时长（默认 30 秒）。</div>
+        </div>
+
+        <div class="sitem">
+          <label>域名黑名单 (Domain Blacklist)</label>
+          <textarea id="cfgFullBlacklist" rows="4" placeholder="每行一个域名，例如：&#10;spam.example.com&#10;tempmail.net"></textarea>
+          <div class="tip">命中黑名单域名的账号将被拒绝加入账号池：手动添加与批量导入统一拦截，池内成员凭据刷新同样拦截，避免黑名单域名变相回流。留空表示不限制；保存后立即生效。</div>
         </div>
       </div>
 
@@ -615,6 +646,41 @@
       </div>
 
 
+      <!-- 上游出站代理 -->
+      <div class="scard">
+        <h3>🌐 上游出站代理 (Proxy / TUN)</h3>
+        <div class="sdesc">配置反代访问 Claude 上游（及测活/查额度/KYC/过CF）的出站路径。保存后热更新即时生效，无需重启。</div>
+
+        <div class="sitem">
+          <label>出站代理模式 (Outbound Proxy Mode)</label>
+          <select id="cfgProxyMode">
+            <option value="auto">自动跟随系统 / TUN（默认：环境变量 → 系统代理 → TUN/直连）</option>
+            <option value="custom">自定义代理 IP 与端口（支持 HTTP / HTTPS / SOCKS5，兼容任意代理软件）</option>
+            <option value="direct">强制直连（忽略系统 HTTP 代理与环境变量，纯走 TUN 虚拟网卡）</option>
+          </select>
+          <div class="tip" style="margin-top:6px">当前生效：<b id="cfgProxyEffective">检测中…</b></div>
+          <div id="cfgProxyBypassWarn" class="tip" style="display:none;margin-top:6px;color:#b45309;background:#fffbeb;border:1px solid #fcd34d;border-radius:6px;padding:6px 8px">
+            ⚠ 检测到系统代理绕过规则只写了 <code>127.*</code> 而无精确 <code>127.0.0.1</code>（且未设 <code>NO_PROXY</code>）。若本机客户端（如 Codex CLI）请求 <code>http://127.0.0.1:8787</code> 被代理软件拦截报空 <code>502</code>，请将客户端改为 <code>http://localhost:8787/v1</code> 或设置用户环境变量 <code>NO_PROXY=127.0.0.1,localhost,::1</code>（不影响本网关本身继续走代理）。
+          </div>
+        </div>
+
+        <div id="cfgProxyCustomFields" style="display:none">
+          <div class="sitem">
+            <label>代理协议 / IP（或域名）/ 端口</label>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <select id="cfgProxyProto" style="width:110px">
+                <option value="http">HTTP</option>
+                <option value="https">HTTPS</option>
+                <option value="socks5">SOCKS5</option>
+              </select>
+              <input id="cfgProxyHost" placeholder="127.0.0.1" style="flex:1;min-width:130px">
+              <input id="cfgProxyPort" type="number" min="1" max="65535" step="1" placeholder="7897" style="width:105px">
+            </div>
+            <div class="tip">填任意本机或局域网代理地址与端口（如 <code>127.0.0.1</code> + <code>7897</code>，或其它代理客户端端口）。对 <code>127.0.0.1/localhost</code> 的测试/管理流量自动直连，不会回环死锁。</div>
+          </div>
+        </div>
+      </div>
+
       <!-- 服务状态与存储说明 -->
       <div class="scard">
         <h3>ℹ️ 反代服务信息与即时生效</h3>
@@ -654,7 +720,9 @@
         <option value="">全部类别</option>
         <option value="账号管理">👥 账号管理</option>
         <option value="额度风控">📊 额度风控</option>
-        <option value="凭据密钥">🔑 凭据密钥</option>
+        <option value="密钥管理">🔑 密钥管理</option>
+        <option value="托管工具">🧩 托管工具</option>
+        <option value="客户端调起">🌐 客户端调起</option>
         <option value="系统配置">⚙️ 系统配置</option>
       </select>
       <select id="opStatus" style="padding: 7px 12px; border: 1px solid #d4deee; border-radius: 8px; font-size: 13px; background: #fff;">
@@ -690,7 +758,7 @@
 
 <!-- 新建/编辑 API Key -->
 <div class="mask" id="maskKeyEdit">
-  <div class="modal" style="width:min(560px,94vw)">
+  <div class="modal" style="width:min(560px,94vw);max-height:92vh;overflow:auto">
     <h3 id="keyTitle">新建 Key</h3>
     <p class="hint">额度按 tokens 统计（输入含缓存命中 + 输出）。0 表示不限制，留空等同 0。</p>
 
@@ -702,6 +770,20 @@
         <option value="inference">⚡ 普通调用 Key（仅限调用 API 推理接口，无权登录/操作 WebUI）</option>
         <option value="admin">👑 管理 Key（拥有全权管理权限，可登录 WebUI 控制台及调用 API）</option>
       </select>
+    </div>
+
+    <!-- 接口权限开关：默认值随角色联动（admin 勾选 / inference 不勾选），可手动改 -->
+    <div class="field">
+      <label>接口权限</label>
+      <div style="display:flex;gap:12px;flex-wrap:wrap">
+        <label style="display:flex;align-items:center;gap:8px;font-weight:500">
+          <input type="checkbox" id="kHostedTools" style="width:auto"> 允许托管工具（MCP / skills）
+        </label>
+        <label style="display:flex;align-items:center;gap:8px;font-weight:500">
+          <input type="checkbox" id="kWebFetch" style="width:auto"> 允许网页抓取（/v1/tools/fetch）
+        </label>
+      </div>
+      <div class="hsub" style="margin-top:4px">切换角色时重置为该角色默认值（管理 Key 勾选 / 普通调用不勾选），可手动调整</div>
     </div>
 
     <div style="display:flex;gap:12px">
@@ -946,13 +1028,16 @@ const $$ = s => [...document.querySelectorAll(s)];
 /* ---------------- 状态 ---------------- */
 let S = {
   status: null, health: null, search: "", sel: new Set(), editId: null, cd: new Map(),
+  poolView: "available", availabilityKnown: false,
   usage: null, tab: "pool", usageRange: "today", usageAccount: "", kyc: {},
   pagePool: 1, pageUsageAcc: 1, pageLogs: 1, pageOps: 1,
   logRange: "today", logAccount: "", logStatus: "", logSearch: "",
   logs: [], ops: [],
 };
 let K = { list: [], editId: null, page: 1 };
-let pollTimer = null, tickTimer = null, pollGeneration = 0, loadInFlight = null;
+let pollTimer = null, pollGeneration = 0, loadInFlight = null;
+const LOGS_POLL_INTERVAL_MS = 30000;
+let logsFetchedAt = 0, logsLoadedOnce = false, logsInFlight = null;
 let rejectedDashboardKey = null;
 let renderedCardSignature = "";
 
@@ -970,7 +1055,7 @@ function showKey(on, hint) {
     const h = document.getElementById("keyHint");
     if (h) {
       h.innerHTML = hint
-        ? `<span style="color:${hint.includes('权限不足') || hint.includes('失败') || hint.includes('❌') ? '#dc2626' : 'var(--sub)'};font-weight:600">${hint}</span>`
+        ? `<span style="color:${hint.includes('权限不足') || hint.includes('失败') || hint.includes('❌') ? '#dc2626' : 'var(--sub)'};font-weight:600">${esc(hint)}</span>`
         : "请输入角色为「管理 Key (Admin)」的密钥。普通调用 Key 仅限调用 API 推理接口，无 WebUI 管理权限。";
     }
   }
@@ -1004,8 +1089,14 @@ function renderPaginationBar(pg, onPageFnName) {
 
 function cardStatusSignature(st) {
   if (!st) return "";
-  return JSON.stringify([S.health?.plan || "", st.min_quota_remaining, S.pagePool, S.search,
-    st.accounts.map(a => [a.id, a.enabled, a.exhausted, a.cooldown_remaining_s > 0, a.inflight, a.fail_streak, S.sel.has(a.id)])]);
+  return JSON.stringify([S.health?.plan || "", st.min_quota_remaining, st.upstream_backoff?.state,
+    st.local_eligible_now, S.pagePool, S.poolView, S.search, S.availabilityKnown,
+    st.accounts.map(a => [a.id, a.available, a.unavailable_reason, a.enabled, a.exhausted,
+      a.cooldown_remaining_s > 0, a.inflight, a.fail_streak, S.sel.has(a.id),
+      // 额度读数/更新时间/低额度标记也必须进入签名：查完额度后即使账号状态没变，
+      // 卡片也要立即重绘，否则会一直显示旧窗口的百分比
+      a.quota_5h, a.quota_7d, a.quota_5h_stale, a.quota_7d_stale,
+      a.quota_updated_at, a.low_quota, a.quota_remaining])]);
 }
 
 async function api(path, opts = {}) {
@@ -1135,48 +1226,18 @@ function pollCfVerify(fid) {
   }, 1500);
 }
 
-function startSerialPoll(intervalMs, poll, immediate = false) {
-  let timer = null, stopped = false, running = false, controller = null;
-  const canRun = () => !stopped && !document.hidden;
-  const schedule = delay => {
-    if (timer === null && canRun()) timer = setTimeout(tick, delay);
-  };
-  const tick = async () => {
-    timer = null;
-    if (!canRun() || running) return;
-    running = true;
-    controller = new AbortController();
-    try { await poll(controller.signal); } catch {}
-    finally {
-      controller = null;
-      running = false;
-      schedule(intervalMs);
-    }
-  };
-  const onVisibilityChange = () => {
-    if (document.hidden) {
-      if (timer !== null) clearTimeout(timer);
-      timer = null;
-    } else schedule(0);
-  };
-  document.addEventListener("visibilitychange", onVisibilityChange);
-  schedule(immediate ? 0 : intervalMs);
-  return () => {
-    stopped = true;
-    if (timer !== null) clearTimeout(timer);
-    timer = null;
-    controller?.abort();
-    document.removeEventListener("visibilitychange", onVisibilityChange);
-  };
-}
-
 /* ---------------- 渲染 ---------------- */
-const pctText = v => (v == null ? "—" : Math.round(v * 100) + "%");
+const pctText = v => {
+  if (v == null) return "—";
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.round(n * 100) + "%" : "—";
+};
 function usedPct(w) {
   if (!w) return null;
   const u = w.utilization ?? w.utilised ?? w.used;
-  if (typeof u !== "number") return null;
-  return u > 1 ? Math.min(100, u) : Math.round(u * 100);
+  const n = typeof u === "number" ? u : Number(u);
+  if (u == null || !Number.isFinite(n)) return null;
+  return n > 1 ? Math.min(100, Math.round(n)) : Math.round(n * 100);
 }
 function barCls(p) { return p == null ? "n" : p >= 80 ? "d" : p >= 60 ? "w" : ""; }
 function fmtReset(ms) {
@@ -1191,41 +1252,77 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g,
 const dt = ms => ms ? new Date(ms).toLocaleString("zh-CN", { hour12: false }) : "—";
 
 function matches(a) {
+  if (S.poolView !== "all" && !S.availabilityKnown) return false;
+  switch (S.poolView) {
+    case "available": if (!a.available) return false; break;
+    case "unavailable": if (a.available !== false) return false; break;
+    case "exhausted": if (!a.exhausted) return false; break;
+    case "inactive": if (a.enabled && !(a.cooldown_remaining_s > 0 && !a.exhausted)) return false; break;
+    case "invalid": if (a.unavailable_reason !== "session_invalid") return false; break;
+    case "inflight": if (!(a.inflight > 0)) return false; break;
+  }
   const q = S.search.trim().toLowerCase();
   if (!q) return true;
   return [a.label, a.org, a.session_key, a.source].some(v => String(v || "").toLowerCase().includes(q));
 }
 
+function renderAdmission(now = Date.now()) {
+  const st = S.status;
+  const gate = S.availabilityKnown ? st.upstream_backoff : null;
+  const cooling = gate?.state === "backoff";
+  const remaining = cooling ? Math.max(0, Math.ceil((gate.retry_at - now) / 1000)) : 0;
+  const limited = gate && gate.state !== "open";
+  const localEligible = Number(st?.local_eligible_now) || 0;
+  const label = cooling ? (remaining ? `上游瞬时退避 · ${remaining}s` : "上游瞬时退避 · 待探测")
+    : gate?.state === "awaiting_probe" ? "边缘限流待探测恢复"
+    : gate?.state === "probing" ? "正在确认恢复"
+    : !gate ? (st ? "可用状态未知" : "检测中")
+    : st.eligible_now > 0 ? "可接收请求" : "无可用账号";
+  const tone = !gate ? "mute" : cooling ? "bad" : limited ? "info" : st.eligible_now > 0 ? "ok" : "bad";
+  const pill = $("#pillHealth");
+  pill.className = "pill " + tone;
+  pill.innerHTML = '<span class="dot"></span>' + esc(label);
+  pill.title = limited
+    ? `边缘/并发瞬时限流（账号仍有额度，非 429 配额耗尽）：上游返回无 resetsAt 的 429，全池暂缓后自动探测恢复；本地仍有 ${localEligible} 个有额度候选账号。`
+    : (st?.eligible_now > 0 ? "当前可正常调度请求" : "暂无可用账号（请检查账号启用状态或 429 配额耗尽池）");
+  const candidates = $("#tCandidates");
+  const queued = Number(st?.waiting_for_upstream) || 0;
+  candidates.hidden = !limited && !queued;
+  candidates.textContent = [
+    limited ? `边缘/并发瞬时退避中（账号仍有额度 · 本地候选 ${localEligible} 个）` : "",
+    queued ? `${queued} 条请求排队中` : "",
+  ].filter(Boolean).join(" · ");
+}
+
 function renderStats() {
   const st = S.status; if (!st) return;
   const accs = st.accounts;
-  const cool = accs.filter(a => a.cooldown_remaining_s > 0 && !a.exhausted).length;
+  const cool = accs.filter(a => a.enabled && a.cooldown_remaining_s > 0 && !a.exhausted).length;
   const off = accs.filter(a => !a.enabled).length;
-  const exh = accs.filter(a => a.exhausted);
-  const fly = accs.reduce((s, a) => s + a.inflight, 0);
-  $("#tTotal").textContent = st.total;
-  $("#tEligible").innerHTML = st.eligible_now + ' <small>/ ' + st.enabled + " 启用</small>";
-  // 429 耗尽池：配额窗口没过之前不进有效池，到点自动回池
+  const exhausted = Number(st.exhausted_pool) || 0;
+  const fly = accs.reduce((s, a) => s + (Number(a.inflight) || 0), 0);
+  const totalCap = accs.reduce((s, a) => s + (Number(a.capacity) || 0), 0);
+  const thrPct = Math.round((Number(st.min_quota_remaining ?? .2) || 0) * 100);
+  $("#tTotal").textContent = Number(st.total) || 0;
+  $("#tEligible").innerHTML = (S.availabilityKnown ? (Number(st.eligible_now) || 0) : "–") + ' <small>/ ' + (Number(st.enabled) || 0) + " 启用</small>";
   const nextAt = st.next_restore_at;
-  $("#tExhausted").innerHTML = exh.length
-    ? exh.length + ' <small>' + (nextAt ? '最早 ' + new Date(nextAt).toLocaleString("zh-CN", { hour12: false }) + ' 恢复' : '等待恢复') + '</small>'
+  $("#tExhausted").innerHTML = exhausted
+    ? exhausted + ' <small>' + (nextAt ? '最早 ' + esc(new Date(nextAt).toLocaleString("zh-CN", { hour12: false })) + ' 解除' : '等待额度恢复') + '</small>'
     : '0 <small>（无）</small>';
   $("#tCool").innerHTML = (cool + off) + ' <small>（冷却 ' + cool + " · 停用 " + off + "）</small>";
-  $("#tFly").innerHTML = fly + ' <small>/ 上限 ' + accs.reduce((s, a) => s + a.capacity, 0) + "</small>";
-  $("#pillStrategy").textContent = st.strategy + " · 阈值 " + Math.round((st.min_quota_remaining ?? .2) * 100) + "%";
+  $("#tFly").innerHTML = fly + ' <small>/ 上限 ' + totalCap + "</small>";
+  $("#pillStrategy").textContent = st.strategy + " · 阈值 " + thrPct + "%";
   $("#quotaRule").innerHTML =
-    "额度剩余 &lt; <b>" + Math.round((st.min_quota_remaining ?? .2) * 100) + "%</b> 自动切换账号（" +
-    ({ "round-robin": "严格轮询", "least-loaded": "最闲优先" }[st.strategy] || st.strategy) + "）";
+    "额度剩余 &lt; <b>" + thrPct + "%</b> 自动切换账号（" +
+    ({ "round-robin": "严格轮询", "least-loaded": "最闲优先", "optimal": "综合健康评分" }[st.strategy] || esc(st.strategy)) + "）";
   if (document.activeElement !== $("#cfgStrategy")) $("#cfgStrategy").value = st.strategy || "least-loaded";
   if (document.activeElement !== $("#cfgConc")) $("#cfgConc").value = st.per_account_concurrency || 3;
-  if (document.activeElement !== $("#cfgThr")) $("#cfgThr").value = Math.round((st.min_quota_remaining ?? .2) * 100);
+  if (document.activeElement !== $("#cfgThr")) $("#cfgThr").value = thrPct;
 }
 
 function renderHeader() {
   const h = S.health;
-  const ok = h && h.ok;
-  $("#pillHealth").className = "pill " + (ok ? "ok" : "bad");
-  $("#pillHealth").innerHTML = '<span class="dot"></span>' + (ok ? "反代运行中" : "无可用账号");
+  renderAdmission();
   $("#pillPlan").textContent = h ? String(h.plan || "unknown").toUpperCase() : "—";
   const rawUp = h ? h.upstream : "—";
   $("#upstream").textContent = String(rawUp || "—").replace(/^undefined\//, "https://claude.ai/");
@@ -1270,23 +1367,48 @@ function kycChip(id) {
   return html;
 }
 
+function isTransientLimitErr(errText) {
+  return /concurr|resetsAt\\?":\s*null|边缘|瞬时/i.test(String(errText || ""));
+}
+
 function card(a) {
   const cdEnd = S.cd.get(a.id);
-  const cdSec = cdEnd ? Math.max(0, Math.ceil((cdEnd - Date.now()) / 1000)) : a.cooldown_remaining_s;
-  const exhSec = a.exhausted ? Math.max(0, Math.ceil((a.exhausted_until - Date.now()) / 1000)) : 0;
-  const p5 = a.exhausted ? 100 : usedPct(a.quota_5h);
+  const cdSec = Number(cdEnd ? Math.max(0, Math.ceil((cdEnd - Date.now()) / 1000)) : a.cooldown_remaining_s) || 0;
+  const exhSec = a.exhausted ? (Math.max(0, Math.ceil(((Number(a.exhausted_until) || 0) - Date.now()) / 1000)) || 0) : 0;
+  const p5 = usedPct(a.quota_5h);
   const p7 = usedPct(a.quota_7d);
+  // 过期窗口：显示上次读数并明确标注，避免把昨天的 88% 当成当前用量
+  const p5Last = usedPct(a.quota_5h_last);
+  const p7Last = usedPct(a.quota_7d_last);
+  const stale5 = a.quota_5h_stale && p5Last != null;
+  const stale7 = a.quota_7d_stale && p7Last != null;
   const rem = a.exhausted ? 0 : a.quota_remaining;
   const low = a.low_quota;
   const plan = (S.health && S.health.plan) || "";
   const isFree = /free|default/i.test(plan) || !plan;
   const name = a.label || a.session_key || a.id;
+  const blockedInfo = {
+    session_invalid: ["会话失效 · 请更新登录凭据", "上游返回 session_invalid，需重新获取有效 sessionKey"],
+    busy: ["并发已满（瞬时占用）", "当前在途请求已达单账号并发上限"],
+    missing_credentials: ["凭据或组织缺失", "缺少有效的 sessionKey 或 org UUID"],
+    upstream_backoff: ["边缘瞬时退避 · 账号仍有额度", "全池边缘/并发瞬时限流（非 429 配额耗尽），倒计时结束自动探测恢复"],
+    upstream_awaiting_probe: ["边缘限流待探测恢复（仍有额度）", "全池瞬时限流退避倒计时已结束，等待下一笔业务请求探测恢复"],
+    upstream_probing: ["正在探测恢复（仍有额度）", "当前正在用一笔请求探测上游是否解除瞬时限流"],
+  }[a.unavailable_reason];
+  const isConcurrCd = isTransientLimitErr(a.last_error);
+  const inflightN = Number(a.inflight) || 0;
+  const capN = Number(a.capacity) || 0;
+  const okN = Number(a.ok) || 0;
+  const failN = Number(a.fail) || 0;
+  const streakN = Number(a.fail_streak) || 0;
+  const tokTotal = Number(a.tokens_total ?? ((Number(a.tokens_in_est) || 0) + (Number(a.tokens_out_est) || 0))) || 0;
+  const tokCached = Number(a.tokens_cached) || 0;
 
   return `<div class="acc ${low ? "low" : ""} ${a.enabled ? "" : "off"} ${a.exhausted ? "exhausted" : ""}" data-id="${esc(a.id)}">
     <div class="acc-top">
       <input type="checkbox" class="ck" ${S.sel.has(a.id) ? "checked" : ""}>
       <span class="acc-name" title="${esc(a.session_key)}">${esc(name)}</span>
-      ${a.exhausted ? '<span class="badge err">429 耗尽</span>' : (low ? '<span class="badge lowq">LOW QUOTA</span>' : "")}
+      ${a.exhausted ? '<span class="badge err" title="上游返回了明确 resetsAt 重置时间，本周期 5h/7d 配额已耗尽">429 配额耗尽</span>' : (low ? '<span class="badge lowq">LOW QUOTA</span>' : "")}
       ${isFree ? '<span class="badge free">FREE</span>' : '<span class="badge">' + esc(plan) + "</span>"}
       <label class="switch" title="启用/停用"><input type="checkbox" class="en" ${a.enabled ? "checked" : ""}><i></i></label>
     </div>
@@ -1295,70 +1417,82 @@ function card(a) {
       <span>org <b>${esc((a.org || "").slice(0, 14) || "—")}</b></span>
       <span title="sessionKey">${esc(a.session_key || "—")}</span>
     </div>
-    <div class="qline" title="5h 当前会话窗口 · 上游只在响应 SSE 里上报利用率">
-      <span class="qlabel">🕐 当前会话</span>
-      <span class="bar ${barCls(p5)}"><span style="width:${p5 ?? 0}%"></span></span>
-      <span class="pct">${p5 == null ? "—" : "已用 " + p5 + "%"}</span>
-      <span class="rem">${a.exhausted ? "🚫 429 耗尽" : (rem != null ? "剩 " + Math.round(rem * 100) + "%" : (a.quota_detail?.probed ? "待上报" : "未上报 · 点📊查额度"))}</span>
+    <div class="qline" title="5 小时窗口 ${esc(fmtReset(a.quota_5h?.resets_at || a.quota_5h_last?.resets_at))}${stale5 ? "；该窗口已重置，此为上一周期的最后读数" : ""}">
+      <span class="qlabel">🕐 近 5 小时</span>
+      <span class="bar ${barCls(stale5 ? null : p5)}"><span style="width:${stale5 ? 0 : (p5 ?? 0)}%"></span></span>
+      <span class="pct">${stale5 ? `上次 ${p5Last}%（已重置）` : p5 == null ? "—" : "已用 " + p5 + "%"}</span>
+      <span class="rem">${stale5 ? "当前待上报" : p5 == null ? "待上报" : "剩 " + Number((100 - p5).toFixed(2)) + "%"}</span>
     </div>
-    <div class="qline" title="官方 7 天滚动周额度窗口（7d Weekly Quota，Anthropic 官方无月额度机制）">
+    <div class="qline" title="官方 7 天滚动周额度窗口（7d Weekly Quota，Anthropic 官方无月额度机制）${stale7 ? "；该窗口已重置，此为上一周期的最后读数" : ""}">
       <span class="qlabel">📅 本周(7天)</span>
-      <span class="bar ${barCls(p7)}"><span style="width:${p7 ?? 0}%"></span></span>
-      <span class="pct">${p7 == null ? "—" : "已用 " + p7 + "%"}</span>
-      <span class="rem">${a.exhausted && a.exhausted_until ? fmtReset(a.exhausted_until) : (a.quota_7d ? fmtReset(a.quota_7d.resets_at) : (a.quota_5h ? fmtReset(a.quota_5h.resets_at) : ""))}</span>
+      <span class="bar ${barCls(stale7 ? null : p7)}"><span style="width:${stale7 ? 0 : (p7 ?? 0)}%"></span></span>
+      <span class="pct">${stale7 ? `上次 ${p7Last}%（已重置）` : p7 == null ? "—" : "已用 " + p7 + "%"}</span>
+      <span class="rem" title="${esc(fmtReset(a.quota_7d?.resets_at || a.quota_7d_last?.resets_at))}">${stale7 ? "当前待上报" : p7 == null ? "待上报" : "剩 " + Number((100 - p7).toFixed(2)) + "%"}</span>
     </div>
     <div class="qdetail" title="free 档按滚动 5h/7d 窗口的消息使用强度限额，上游不返回 token 或消息条数配额">
       ${a.quota_detail ? `<span>档位 <b>${esc(a.quota_detail.rate_limits?.tier || "default_claude_ai")}</b></span>
-        <span>并发 <b>${a.quota_detail.rate_limits ? (a.quota_detail.rate_limits.concurrents?.claude_haiku_5_5 ?? Object.values(a.quota_detail.rate_limits.concurrents || {})[0] ?? "—") : "—"}</b>/模型</span>
+        <span>并发 <b>${(() => { const rl = a.quota_detail.rate_limits; if (!rl) return "—"; const c = rl.concurrents?.claude_haiku_5_5 ?? Object.values(rl.concurrents || {})[0]; return c == null ? "—" : (Number(c) || 0); })()}</b>/模型</span>
         <span>限流窗口 <b>${esc(a.quota_detail.representative_claim || "five_hour")}</b></span>`
         : `<span>额度未上报</span>`}
-      <span title="完整输入（含缓存命中）+ 输出。缓存命中的 token 同样占用上游上下文与额度，所以计入总量；数据来自请求级用量日志（含失败请求）">已用 <b>${(a.tokens_total ?? ((a.tokens_in_est || 0) + (a.tokens_out_est || 0))).toLocaleString()}</b> tokens${a.tokens_cached ? ` <span style="color:var(--sub)">｜其中缓存 ${(a.tokens_cached).toLocaleString()}</span>` : ""}</span>
+      <span title="完整输入（含缓存命中）+ 输出。缓存命中的 token 同样占用上游上下文与额度，所以计入总量；数据来自请求级用量日志（含失败请求）">已用 <b>${tokTotal.toLocaleString()}</b> tokens${tokCached ? ` <span style="color:var(--sub)">｜其中缓存 ${tokCached.toLocaleString()}</span>` : ""}</span>
     </div>
-    ${low && !a.exhausted ? `<div class="warnline">⚠️ 剩余 ${rem != null ? Math.round(rem * 100) + "%" : "--"} &lt; ${Math.round((S.status.min_quota_remaining ?? .2) * 100)}%，轮询已自动切走该账号</div>` : ""}
     <div class="statsline">
       ${kycChip(a.id)}
-      <span class="chip">在途 ${a.inflight}/${a.capacity}</span>
-      <span class="chip">✔ ${a.ok} / ✖ ${a.fail}</span>
-      ${a.exhausted ? `<span class="chip err" title="配额窗口耗尽（${esc(a.exhausted_reason || "quota")}），${a.exhausted_until ? new Date(a.exhausted_until).toLocaleString("zh-CN", { hour12: false }) + " 自动恢复到有效池" : "等待恢复"}；恢复前不参与调度">🚫 429 耗尽${exhSec ? " · " + Math.ceil(exhSec / 60) + " 分钟" : ""}</span>` : ""}
-      ${low && !a.exhausted ? `<span class="chip" style="background:#fef3c7;color:#92400e;border-color:#fcd34d" title="剩余额度低于设定的阈值，调度器已自动切走避让此账号">⚠️ 阈值避让(${rem != null ? Math.round(rem * 100) + "%" : "--"})</span>` : ""}
-      ${cdSec > 0 && !a.exhausted ? `<span class="chip cooldown">⏳ 冷却 ${cdSec}s</span>` : ""}
-      ${a.fail_streak > 0 && !cdSec && !a.exhausted ? `<span class="chip">连败 ${a.fail_streak}</span>` : ""}
+      <span class="chip">在途 ${inflightN}/${capN}</span>
+      <span class="chip">✔ ${okN} / ✖ ${failN}</span>
+      ${a.exhausted ? `<span class="chip err" title="【429 配额耗尽】上游返回明确 resetsAt 重置时间（${esc(a.exhausted_reason || "quota")}），不同于边缘/并发瞬时限流；${a.exhausted_until ? esc(new Date(a.exhausted_until).toLocaleString("zh-CN", { hour12: false })) + " 解除配额阻塞" : "等待恢复"}">🚫 429 配额耗尽${exhSec ? " · " + Math.ceil(exhSec / 60) + " 分钟" : ""}</span>` : ""}
+      ${low && !a.exhausted ? `<span class="chip" style="background:#fef3c7;color:#92400e;border-color:#fcd34d" title="有额度更充足的候选时优先调度其他账号；否则仍可作为候补">⚠️ 低于阈值(${rem != null ? Math.round((Number(rem) || 0) * 100) + "%" : "--"})</span>` : ""}
+      ${cdSec > 0 && !a.exhausted ? `<span class="chip cooldown" title="${isConcurrCd ? "边缘/并发瞬时限流：账号仍有额度（非 429 配额耗尽），数秒后自动恢复" : "单账号瞬时/异常冷却（非 429 配额耗尽），倒计时结束自动恢复"}">⏳ ${isConcurrCd ? "并发/边缘冷却" : "瞬时冷却"} ${cdSec}s</span>` : ""}
+      ${streakN > 0 && !cdSec && !a.exhausted ? `<span class="chip">连败 ${streakN}</span>` : ""}
+      ${blockedInfo ? `<span class="chip err" title="${esc(blockedInfo[1])}">${esc(blockedInfo[0])}</span>` : ""}
       ${a.enabled ? "" : '<span class="chip err">已停用</span>'}
     </div>
     ${a.last_error ? `<div class="errline" title="${esc(a.last_error)}">✖ ${esc(a.last_error)}</div>` : ""}
     <div class="actions-grid">
       <div class="actions-row">
-        <button class="btn sm" data-act="quota" title="主动查额度：发 1 条极小消息取回 5h 会话与 7d 周额度利用率">📊 查额度</button>
-        <button class="btn sm" data-act="kyc" title="查询各组织 KYC 状态（只读接口，不消耗额度）">🪪 KYC</button>
-        <button class="btn sm" data-act="test" title="校验登录态连通性">🧪 测试</button>
+        <button class="btn sm" data-act="quota" title="无论账号处于何种状态，强制发送一条最小消息实测当前额度">📊 查额度</button>
+        <button class="btn sm" data-act="kyc" title="查询各组织 KYC 状态（无论停用或受限均可查，只读不消耗额度）">🪪 KYC</button>
+        <button class="btn sm" data-act="test" title="无论账号处于何种状态，向所选真实模型发起最小对话测活并刷新额度">🧪 测活</button>
         <button class="btn sm" data-act="edit" title="修改账号备注">✏️ 备注</button>
       </div>
       <div class="actions-row">
-        <button class="btn sm" data-act="uncd" ${cdSec > 0 ? "" : "disabled"} title="清除冷却状态与连续失败计数">⏱ 清冷却</button>
-        ${/cloudflare|challenge/i.test(a.last_error || "") ? `<button class="btn sm cf-btn" data-act="cfpass" title="弹出一个无痕 Chrome 窗口，完成 Cloudflare 验证后自动把新 cf_clearance + 配套 UA 写回该账号并清冷却">🛡 过CF</button>` : ""}
+        <button class="btn sm" data-act="uncd" title="清除冷却、429 耗尽、失效标记、错误记录与连续失败计数">⏱ 清冷却</button>
+        <button class="btn sm ${/cloudflare|challenge/i.test(a.last_error || "") ? "cf-btn" : ""}" data-act="cfpass" title="无论账号当前状态，弹出无痕 Chrome 完成 Cloudflare 验证并回写 cf_clearance + UA">🛡 过CF</button>
+        <button class="btn sm" data-act="openweb" title="在本机浏览器打开官方网页端并注入登录态">🌐 网页</button>
         <button class="btn sm danger icon-del" data-act="del" title="删除账号">🗑</button>
       </div>
     </div>
-    <div class="foot"><span>创建 ${dt(a.created_at)}</span><span>最近使用 ${dt(a.last_used_at)}</span></div>
+    <div class="foot"><span>创建 ${esc(dt(a.created_at))}</span><span>最近使用 ${esc(dt(a.last_used_at))}</span></div>
   </div>`;
 }
 
 function renderCards() {
   const st = S.status; if (!st) return;
   const list = st.accounts.filter(matches);
+  const visible = new Set(list.map(a => a.id));
+  for (const id of S.sel) if (!visible.has(id)) S.sel.delete(id);
   const pg = paginate(list, S.pagePool, 20);
   S.pagePool = pg.currentPage;
   const storm = st.cf_storm;
   const stormBanner = storm?.active
-    ? `<div style="grid-column:1/-1;background:#fef2f2;border:1px solid #fca5a5;color:#991b1b;border-radius:12px;padding:12px 16px;font-weight:600" title="Cloudflare 把池子里大部分 clearance 作废了，完成类请求会 502 + 冷却；点上方「🛡 批量过CF」重新过墙（几分钟，挑战基本自动过）">🛡 <b>CF 风暴</b>：近 ${storm.window_min} 分钟 ${storm.count} 次 challenge（阈值 ${storm.threshold}）—— 池子大面积被拦，建议点「🛡 批量过CF」</div>`
+    ? `<div style="grid-column:1/-1;background:#fef2f2;border:1px solid #fca5a5;color:#991b1b;border-radius:12px;padding:12px 16px;font-weight:600" title="Cloudflare 把池子里大部分 clearance 作废了，完成类请求会 502 + 冷却；点上方「🛡 批量过CF」重新过墙（几分钟，挑战基本自动过）">🛡 <b>CF 风暴</b>：近 ${Number(storm.window_min) || 0} 分钟 ${Number(storm.count) || 0} 次 challenge（阈值 ${Number(storm.threshold) || 0}）—— 池子大面积被拦，建议点「🛡 批量过CF」</div>`
     : "";
-  $("#grid").innerHTML = stormBanner + (pg.pageItems.length
+  const gate = S.availabilityKnown ? st.upstream_backoff : null;
+  const backoffBanner = gate && gate.state !== "open"
+    ? `<div style="grid-column:1/-1;background:#fffbeb;border:1px solid #fcd34d;color:#92400e;border-radius:12px;padding:10px 14px;font-size:12.5px;line-height:1.5">⏳ <b>全池边缘/并发瞬时限流退避中（账号仍有额度，非 429 配额耗尽）</b>：本地仍有 <b>${Number(st.local_eligible_now) || 0}</b> 个有额度候选账号，退避结束后会自动探测恢复；只有带「🚫 429 配额耗尽」且含 <code>resetsAt</code> 的账号才是本周期额度用完。</div>`
+    : "";
+  $("#grid").innerHTML = stormBanner + backoffBanner + (pg.pageItems.length
     ? pg.pageItems.map(card).join("")
-    : `<div class="empty">${st.total ? "没有匹配的账号" : "还没有账号 —— 请点「手动输入」添加你的账号"} </div>`);
+    : `<div class="empty">${!st.total ? "还没有账号"
+      : S.poolView !== "all" && !S.availabilityKnown ? "可用状态未知"
+      : S.poolView === "available" && !st.eligible_now ? "当前没有可用账号"
+      : "没有匹配的账号"}</div>`);
   const selN = S.sel.size;
   $("#selInfo").textContent = selN ? "已选 " + selN + " 个账号" : "";
+  $("#btnEnableSel").style.display = selN ? "" : "none";
   $("#btnDelSel").style.display = selN ? "" : "none";
   const curPageIds = pg.pageItems.map(a => a.id);
+  $("#selAll").disabled = curPageIds.length === 0;
   $("#selAll").checked = curPageIds.length > 0 && curPageIds.every(id => S.sel.has(id));
   $("#pagePool").innerHTML = renderPaginationBar(pg, "window.goPoolPage");
   renderedCardSignature = cardStatusSignature(st);
@@ -1384,8 +1518,18 @@ function renderSettings() {
   if (document.activeElement !== $("#cfgFullPruneKeep")) $("#cfgFullPruneKeep").value = st.prune_keep_recent_tools ?? 4;
   if (document.activeElement !== $("#cfgFullEffort")) $("#cfgFullEffort").value = st.default_effort || "max";
   if (document.activeElement !== $("#cfgFullPrice")) $("#cfgFullPrice").value = st.price_per_million_tokens || 0;
+  if (document.activeElement !== $("#cfgFullBlacklist")) $("#cfgFullBlacklist").value = (st.domain_blacklist || []).join("\n");
+  const up = st.upstream_proxy || {};
+  if (document.activeElement !== $("#cfgProxyMode")) $("#cfgProxyMode").value = up.mode || "auto";
+  if (document.activeElement !== $("#cfgProxyProto")) $("#cfgProxyProto").value = up.protocol || "http";
+  if (document.activeElement !== $("#cfgProxyHost")) $("#cfgProxyHost").value = up.host || "";
+  if (document.activeElement !== $("#cfgProxyPort")) $("#cfgProxyPort").value = up.port ? String(up.port) : "";
+  toggleProxyFields();
+  const eff = st.upstream_proxy_effective || {};
+  if ($("#cfgProxyEffective")) $("#cfgProxyEffective").textContent = eff.label || "auto";
+  if ($("#cfgProxyBypassWarn")) $("#cfgProxyBypassWarn").style.display = eff.bypass_warning ? "" : "none";
   if ($("#srvAddr")) $("#srvAddr").textContent = location.origin + "/v1";
-  if ($("#srvAccCount")) $("#srvAccCount").textContent = `${st.total} 个账号 (${st.eligible_now} 可用 / ${st.enabled} 启用)`;
+  if ($("#srvAccCount")) $("#srvAccCount").textContent = `${Number(st.total) || 0} 个账号 (${st.upstream_backoff ? (Number(st.eligible_now) || 0) : "–"} 可用 / ${Number(st.enabled) || 0} 启用)`;
 }
 
 function render() {
@@ -1400,8 +1544,8 @@ function render() {
 }
 
 /* ---------------- 用量统计看板 ---------------- */
-const nfmt = n => (n || 0).toLocaleString("zh-CN");
-const pct = v => Math.round((v || 0) * 100) + "%";
+const nfmt = n => (Number(n) || 0).toLocaleString("zh-CN");
+const pct = v => Math.round((Number(v) || 0) * 100) + "%";
 function switchTab(t) {
   S.tab = t;
   $("#tabPool").classList.toggle("on", t === "pool");
@@ -1420,7 +1564,10 @@ function switchTab(t) {
 
   if (t === "pool") renderCards();
   if (t === "usage") loadUsage();
-  if (t === "logs") loadLogs();
+  if (t === "logs") {
+    if (!logsLoadedOnce || Date.now() - logsFetchedAt >= 3000) loadLogs();
+    else renderLogs();
+  }
   if (t === "keys") loadKeys();
   if (t === "settings") renderSettings();
   if (t === "ops") loadOperations();
@@ -1639,7 +1786,7 @@ function renderUsage() {
     const r = byId.get(a.id) || {};
     return `<tr><td class="namecell" title="${esc(a.label)}">${esc(a.label.slice(0, 22))}</td><td>${a.enabled ? "启用" : "停用"}</td>
       <td>${nfmt(r.requests)}</td><td>${nfmt(r.new_input_tokens)}</td><td>${nfmt(r.output_tokens)}</td>
-      <td><b>${nfmt(r.total_tokens ?? a.total_tokens_est)}</b></td><td>${pct(r.cache_hit_rate)}</td>
+      <td><b>${nfmt(r.total_tokens ?? 0)}</b></td><td>${r.requests ? pct(r.cache_hit_rate) : "—"}</td>
       <td>${a.quota_remaining == null ? "—" : pct(a.quota_remaining)}</td></tr>`;
   }).join("") : `<tr><td colspan="8" class="empty">暂无账号数据</td></tr>`;
   $("#uAccounts").innerHTML = accRows;
@@ -1655,18 +1802,27 @@ window.goUsageAccPage = page => {
 
 /* ---------------- 请求明细日志看板 ---------------- */
 async function loadLogs(silent) {
-  try {
-    const q = new URLSearchParams({
-      range: S.logRange || "today",
-      limit: "500",
-    });
-    if (S.logAccount) q.set("accountId", S.logAccount);
-    const r = await api("/v1/usage/logs?" + q.toString());
-    S.logs = r.logs || [];
-    renderLogs();
-  } catch (e) {
-    if (!silent && S.tab === "logs") toast(e.message, true);
-  }
+  if (logsInFlight) return logsInFlight;
+  const run = (async () => {
+    try {
+      const q = new URLSearchParams({
+        range: S.logRange || "today",
+        limit: "100",
+      });
+      if (S.logAccount) q.set("accountId", S.logAccount);
+      const r = await api("/v1/usage/logs?" + q.toString());
+      S.logs = r.logs || [];
+      logsFetchedAt = Date.now();
+      logsLoadedOnce = true;
+      renderLogs();
+    } catch (e) {
+      if (!silent && S.tab === "logs") toast(e.message, true);
+    } finally {
+      if (logsInFlight === run) logsInFlight = null;
+    }
+  })();
+  logsInFlight = run;
+  return run;
 }
 
 function renderLogs() {
@@ -1704,45 +1860,57 @@ function renderLogs() {
   $("#logCountSummary").textContent = `共 ${allLogs.length} 条流水 · 筛选命中 ${filtered.length} 条（成功 ${okCount} · 失败 ${errCount}）`;
 
   $("#uLogs").innerHTML = pg.pageItems.length ? pg.pageItems.map(e => {
-    const speed = e.tps ? e.tps.toFixed(1) + " tok/s" : "—";
-    const secs = ms => ms ? (ms / 1000).toFixed(1) + "s" : "—";
+    const tpsNum = Number(e.tps);
+    const tpsE2eNum = Number(e.tps_e2e);
+    const tpsLegNum = Number(e.tps_legacy);
+    const speed = Number.isFinite(tpsNum) && tpsNum > 0 ? tpsNum.toFixed(1) + " tok/s" : "—";
+    const secs = ms => {
+      const n = Number(ms);
+      return Number.isFinite(n) && n > 0 ? (n / 1000).toFixed(1) + "s" : "—";
+    };
     const speedTip = [
       `真实出字速度 ${speed}`,
-      `正文 ${e.text_tokens ?? 0} tok / 思考 ${e.think_tokens ?? 0} tok`,
+      `正文 ${Number(e.text_tokens) || 0} tok / 思考 ${Number(e.think_tokens) || 0} tok`,
       `首字 ${secs(e.ttfb_ms)}`,
       `思考 ${secs(e.think_ms)}`,
       `书写 ${secs(e.write_ms)}`,
       `吐字窗口 ${secs(e.gen_ms)}`,
       `收尾空闲 ${secs(e.idle_ms)}`,
-      `端到端 ${e.tps_e2e ? e.tps_e2e.toFixed(1) + " tok/s" : "—"}`,
-      `旧口径 ${e.tps_legacy ? e.tps_legacy.toFixed(1) + " tok/s" : "—"}`,
+      `端到端 ${Number.isFinite(tpsE2eNum) && tpsE2eNum > 0 ? tpsE2eNum.toFixed(1) + " tok/s" : "—"}`,
+      `旧口径 ${Number.isFinite(tpsLegNum) && tpsLegNum > 0 ? tpsLegNum.toFixed(1) + " tok/s" : "—"}`,
       e.effort ? `思考档位 ${e.effort}` : "",
     ].filter(Boolean).join("\n");
-    const outTip = `正文 ${e.text_tokens ?? 0} tok｜思考摘要 ${e.think_tokens ?? 0} tok｜合计 ${e.output_tokens ?? 0} tok`;
+    const outTip = `正文 ${Number(e.text_tokens) || 0} tok｜思考摘要 ${Number(e.think_tokens) || 0} tok｜合计 ${Number(e.output_tokens) || 0} tok`;
     let outDisplay = nfmt(e.text_tokens ?? e.output_tokens);
-    if ((!e.text_tokens || e.text_tokens === 0) && (e.think_tokens > 0 || (e.output_tokens > 0 && e.output_tokens !== e.text_tokens))) {
+    if ((!e.text_tokens || Number(e.text_tokens) === 0) && (Number(e.think_tokens) > 0 || (Number(e.output_tokens) > 0 && Number(e.output_tokens) !== Number(e.text_tokens)))) {
       outDisplay = `${nfmt(e.text_tokens || 0)} <span style="font-size:11px;color:#888" title="思考摘要">(${nfmt(e.think_tokens || e.output_tokens)}思考)</span>`;
     }
     const full = String(e.error || e.status || "");
     let short = "err";
+    let statusTip = full;
     if (e.ok) short = "✓";
     else if (e.status === 499 || /client disconnected|client_gone|499/i.test(full)) {
       short = "✖ 499 · 客户端断连";
     } else {
       const m = /(?:completion|create_conversation|HTTP)\s*(\d{3})/.exec(full);
-      const code = m ? m[1] : (e.status || "err");
-      const kind = /concurrents/i.test(full) ? "concurrents"
-        : /rate_limit|exceeded_limit/i.test(full) ? "rate_limit"
+      const code = m ? m[1] : (Number.isFinite(Number(e.status)) ? String(e.status) : "err");
+      const isConcurr = isTransientLimitErr(full);
+      const kind = isConcurr ? "并发/边缘瞬时"
+        : /rate_limit|exceeded_limit/i.test(full) ? "配额耗尽"
         : /cloudflare|challenge/i.test(full) ? "CF"
         : /permission_error|403/i.test(full) ? "auth" : "upstream";
       short = "✖ " + code + " · " + kind;
+      if (isConcurr) statusTip += "\n（说明：边缘/并发瞬时限流，账号仍有额度，非 429 配额耗尽）";
+      else if (/rate_limit|exceeded_limit/i.test(full)) statusTip += "\n（说明：上游返回明确 resetsAt 重置时间，属于 429 配额耗尽）";
     }
-    return `<tr><td>${dt(e.ts)}</td><td class="namecell" title="${esc(e.account_label || "")}">${esc((e.account_label || e.account_id || "—").slice(0, 22))}</td>
+    const ttfbText = e.ttfb_ms == null ? "—" : (Number(e.ttfb_ms) || 0) + "ms";
+    const latText = (Number(e.latency_ms) || 0) + "ms";
+    return `<tr><td>${esc(dt(e.ts))}</td><td class="namecell" title="${esc(e.account_label || "")}">${esc((e.account_label || e.account_id || "—").slice(0, 22))}</td>
       <td>${esc(e.model || "—")}</td><td>${nfmt(e.new_input_tokens)}</td><td title="${esc(outTip)}">${outDisplay}</td>
       <td>${e.cache_hit ? '<b style="color:#16a34a">' + nfmt(e.cached_tokens) + " ✓</b>" : "—"}</td>
-      <td title="${esc(speedTip)}">${speed}</td><td>${secs(e.think_ms)}</td>
-      <td>${e.ttfb_ms == null ? "—" : e.ttfb_ms + "ms"}</td>
-      <td>${e.latency_ms || 0}ms</td><td class="errcell ${e.ok ? "ok" : ""}" title="${esc(full)}">${esc(short)}</td></tr>`;
+      <td title="${esc(speedTip)}">${esc(speed)}</td><td>${esc(secs(e.think_ms))}</td>
+      <td>${esc(ttfbText)}</td>
+      <td>${esc(latText)}</td><td class="errcell ${e.ok ? "ok" : ""}" title="${esc(statusTip)}">${esc(short)}</td></tr>`;
   }).join("") : `<tr><td colspan="11" class="empty">暂无符合条件的日志数据</td></tr>`;
 
   $("#pageLogs").innerHTML = renderPaginationBar(pg, "window.goLogsPage");
@@ -1758,12 +1926,16 @@ function load(silent) {
   const credential = key();
   if (loadInFlight?.credential === credential) return loadInFlight.pending;
   const pending = (async () => {
+    let poolLoaded = false;
     try {
       const opts = { signal: AbortSignal.timeout(12000) };
       const [st, h] = await Promise.all([api("/v1/accounts", opts), api("/healthz", opts).catch(() => S.health)]);
       if (credential !== key()) return false;
+      if (!Array.isArray(st?.accounts)) throw new Error("账号状态响应无效");
       rejectedDashboardKey = null;
       S.status = st;
+      S.availabilityKnown = Boolean(st.upstream_backoff);
+      poolLoaded = true;
       if (h) S.health = h;
       if (st.cf_batch && st.cf_batch.id && !_cfPoll) {
         pollCfVerify(st.cf_batch.id);
@@ -1775,11 +1947,19 @@ function load(silent) {
       if (S.tab === "pool" && cardStatusSignature(st) !== renderedCardSignature) renderCards();
       if (S.tab === "settings") renderSettings();
       if (S.tab === "usage") await loadUsage(silent);
-      if (S.tab === "logs") await loadLogs(silent);
+      if (S.tab === "logs" && (!silent || !logsLoadedOnce || Date.now() - logsFetchedAt >= LOGS_POLL_INTERVAL_MS)) {
+        await loadLogs(silent);
+      }
       if (S.tab === "keys") await loadKeys();
       if (S.tab === "ops") await loadOperations();
       return true;
     } catch (e) {
+      if (!poolLoaded && S.availabilityKnown && (credential === key() || (!key() && credential === rejectedDashboardKey))) {
+        S.availabilityKnown = false;
+        renderAdmission();
+        renderStats();
+        if (S.tab === "pool") renderCards();
+      }
       if (!silent && credential === key()) toast(e.message, true);
       return false;
     }
@@ -1790,6 +1970,12 @@ function load(silent) {
 }
 
 function dashboardPollInterval(status) {
+  if (!S.availabilityKnown) return 5000;
+  const gate = status?.upstream_backoff;
+  if (gate?.state === "backoff") {
+    return Math.max(1000, Math.min(5000, gate.retry_at - Date.now()));
+  }
+  if (gate && gate.state !== "open") return 5000;
   return status?.accounts?.some(a => a.inflight > 0) ? 5000 : 15000;
 }
 function startPoll() {
@@ -1819,19 +2005,24 @@ document.addEventListener("visibilitychange", () => {
 /* 每秒只刷冷却倒计时（避免打断输入焦点） */
 setInterval(() => {
   if (!S.status) return;
+  if (!document.hidden && S.status.upstream_backoff?.state === "backoff") renderAdmission();
   let dirty = false;
   S.status.accounts.forEach(a => {
     const end = S.cd.get(a.id) || 0;
     if (end && Date.now() > end) { S.cd.set(a.id, 0); a.cooldown_remaining_s = 0; dirty = true; }
   });
+  if (dirty) { renderStats(); if (S.poolView === "inactive") renderCards(); }
   if (dirty || !document.hidden) {
     $$(".acc").forEach(el => {
       const a = S.status.accounts.find(x => x.id === el.dataset.id); if (!a) return;
       const end = S.cd.get(a.id) || 0;
-      const sec = end ? Math.max(0, Math.ceil((end - Date.now()) / 1000)) : a.cooldown_remaining_s;
+      const sec = a.exhausted ? 0 : (end ? Math.max(0, Math.ceil((end - Date.now()) / 1000)) : a.cooldown_remaining_s);
       const chip = el.querySelector(".chip.cooldown");
       if (sec > 0 && !chip) renderCards();
-      else if (sec > 0 && chip) chip.textContent = "⏳ 冷却 " + sec + "s";
+      else if (sec > 0 && chip) {
+        const isConcurrCd = isTransientLimitErr(a.last_error);
+        chip.textContent = (isConcurrCd ? "⏳ 并发/边缘冷却 " : "⏳ 瞬时冷却 ") + sec + "s";
+      }
       else if (!sec && chip) renderCards();
     });
   }
@@ -1839,8 +2030,22 @@ setInterval(() => {
 
 /* ---------------- 操作 ---------------- */
 $("#search").addEventListener("input", e => { S.search = e.target.value; S.pagePool = 1; renderCards(); });
+function selectPoolView(view) {
+  S.poolView = view;
+  $("#poolView").value = view;
+  for (const tile of $$(".tile[data-view]")) tile.setAttribute("aria-pressed", String(tile.dataset.view === view));
+  S.pagePool = 1;
+  S.sel.clear();
+  renderCards();
+}
+$("#poolView").addEventListener("change", e => selectPoolView(e.target.value));
+for (const tile of $$(".tile[data-view]")) tile.onclick = () => {
+  S.search = $("#search").value = "";
+  selectPoolView(tile.dataset.view);
+  $("#poolView").scrollIntoView({ block: "center" });
+};
 
-$("#btnRefresh").onclick = () => load(false).then(() => toast("已刷新"));
+$("#btnRefresh").onclick = async () => { if (await load(false)) toast("已刷新"); };
 $("#tabPool").onclick = () => switchTab("pool");
 $("#tabUsage").onclick = () => switchTab("usage");
 $("#tabLogs").onclick = () => switchTab("logs");
@@ -1861,9 +2066,9 @@ $("#btnLogRefresh").onclick = () => loadLogs().then(() => toast("已刷新请求
 let quotaAborted = false;
 $("#btnQuotaAll").onclick = async e => {
   const b = e.currentTarget;
-  const accounts = (S.status?.accounts || []).filter(x => x.enabled);
-  if (!accounts.length) return toast("没有启用的账号", true);
-  if (!confirm(`将对 ${accounts.length} 个账号各发 1 条最小消息以取回额度（消耗极小）。继续？`)) return;
+  const accounts = S.status?.accounts || [];
+  if (!accounts.length) return toast("当前没有任何账号", true);
+  if (!confirm(`将对全部 ${accounts.length} 个账号（含停用/冷却/耗尽/失效状态）各发 1 条最小消息实测当前额度（消耗极小）。继续？`)) return;
 
   quotaAborted = false;
   b.disabled = true;
@@ -1918,18 +2123,24 @@ $("#btnQuotaAll").onclick = async e => {
       try {
         const r = await api("/v1/accounts/" + encodeURIComponent(a.id) + "/quota", {
           method: "POST",
-          body: "{}"
+          body: JSON.stringify({ force: true })
         });
-        if (r.ok) {
+        if (r.cached) {
+          elLast.textContent = `${name} · 返回上次记录`;
+        } else if (r.ok) {
           okN++;
           const q = r.quota || {};
           const u5 = q["5h"]?.utilization, u7 = q["7d"]?.utilization;
-          const u5Text = u5 == null ? "—" : Math.round(u5 * 100) + "%";
-          const u7Text = u7 == null ? "—" : Math.round(u7 * 100) + "%";
-          elLast.innerHTML = `<span style="color:#16a34a">✓ ${esc(name)}: 5h ${u5Text} / 7d ${u7Text}</span>`;
+          const u5Num = u5 == null ? NaN : Number(u5);
+          const u7Num = u7 == null ? NaN : Number(u7);
+          const u5Text = Number.isFinite(u5Num) ? Math.round(u5Num * 100) + "%" : "—";
+          const u7Text = Number.isFinite(u7Num) ? Math.round(u7Num * 100) + "%" : "—";
+          const probeText = r.probe_model ? ` [${esc(r.probe_model)}]` : "";
+          elLast.innerHTML = `<span style="color:#16a34a">✓ ${esc(name)}${probeText}: 5h ${esc(u5Text)} / 7d ${esc(u7Text)}</span>`;
         } else {
           failN++;
-          elLast.innerHTML = `<span style="color:#dc2626">✖ ${esc(name)}: ${esc(r.error || "失败")}</span>`;
+          const errMsg = r.error?.message || r.error || "失败";
+          elLast.innerHTML = `<span style="color:#dc2626">✖ ${esc(name)}: ${esc(errMsg)}</span>`;
         }
       } catch (ex) {
         failN++;
@@ -1950,7 +2161,7 @@ $("#btnQuotaAll").onclick = async e => {
   await Promise.all(workers);
 
   if (quotaAborted) {
-    elCur.textContent = "已由用户手动停止";
+    elCur.textContent = "批量刷新已停止";
     bar.style.background = "#eab308";
     toast(`已停止刷新，已完成 ${doneN}/${total} 个账号（成功 ${okN}，失败 ${failN}）`);
   } else {
@@ -1998,10 +2209,20 @@ $("#btnKycAll").onclick = async e => {
 };
 $("#btnCfAll").onclick = async e => {
   const b = e.currentTarget;
-  const challenged = (S.status?.accounts || []).filter(x => x.enabled !== false && /cloudflare|challenge/i.test(x.last_error || ""));
-  const ids = challenged.map(x => x.id);
-  if (!ids.length) { toast("没有发现被 CF 拦截（cloudflare_challenge）的账号", true); return; }
-  if (!confirm("对 " + ids.length + " 个被 CF 拦截的账号批量过验证？\n会逐个弹出 Chrome 窗口（一次一个），请在窗口里完成验证；每个账号约 20-60 秒，全程自动衔接。")) return;
+  const pool = S.status?.accounts || [];
+  if (!pool.length) { toast("当前没有任何账号", true); return; }
+  // 优先挑「上次错误 = CF 挑战」，其次「未持有 cf_clearance」，若均无则对全量账号重跑过CF（不因停用/状态跳过）
+  let ids = pool.filter(x => /cloudflare|challenge/i.test(x.last_error || "")).map(x => x.id);
+  let reason = "被 CF 拦截";
+  if (!ids.length) {
+    ids = pool.filter(x => x.has_cf_clearance === false).map(x => x.id);
+    reason = "未持有 cf_clearance（裸 sessionKey，最容易被边缘软限流 429）";
+  }
+  if (!ids.length) {
+    ids = pool.map(x => x.id);
+    reason = "全池账号（强制重新过验证刷新 cf_clearance）";
+  }
+  if (!confirm("对 " + ids.length + " 个" + reason + "的账号批量过验证？\n会逐个弹出 Chrome 窗口（一次一个），请在窗口里完成验证；每个账号约 20-60 秒，全程自动衔接。")) return;
   b.disabled = true; b.textContent = "过CF中…";
   try {
     const r = await api("/v1/cfverify/batch", { method: "POST", body: JSON.stringify({ ids }) });
@@ -2025,7 +2246,7 @@ $("#btnKeySave").onclick = async () => {
     try { data = await res.json(); } catch {}
     if (res.status === 403) {
       const errMsg = (data && data.error && data.error.message) || "权限不足：此 Key 为普通调用 Key，仅限调用 API 推理接口，无 WebUI 管理权限！";
-      $("#keyHint").innerHTML = `<span style="color:#dc2626;font-weight:600">❌ ${errMsg}</span>`;
+      $("#keyHint").innerHTML = `<span style="color:#dc2626;font-weight:600">❌ ${esc(errMsg)}</span>`;
       toast(errMsg, true);
       sessionStorage.removeItem('gateway_admin');
       $("#fApi").select();
@@ -2033,7 +2254,7 @@ $("#btnKeySave").onclick = async () => {
     }
     if (res.status === 401) {
       const errMsg = (data && data.error && data.error.message) || "API Key 校验失败，该 Key 不存在或已失效！";
-      $("#keyHint").innerHTML = `<span style="color:#dc2626;font-weight:600">❌ ${errMsg}</span>`;
+      $("#keyHint").innerHTML = `<span style="color:#dc2626;font-weight:600">❌ ${esc(errMsg)}</span>`;
       toast(errMsg, true);
       sessionStorage.removeItem('gateway_admin');
       $("#fApi").select();
@@ -2047,9 +2268,10 @@ $("#btnKeySave").onclick = async () => {
     rejectedDashboardKey = null;
     showKey(false);
     await load(false);
+    startPoll();
     toast("👑 管理员身份验证成功，控制台已就绪！");
   } catch (e) {
-    $("#keyHint").innerHTML = `<span style="color:#dc2626;font-weight:600">❌ 验证失败: ${e.message}</span>`;
+    $("#keyHint").innerHTML = `<span style="color:#dc2626;font-weight:600">❌ 验证失败: ${esc(e.message)}</span>`;
     toast("验证失败: " + e.message, true);
   } finally {
     btn.disabled = false;
@@ -2105,9 +2327,18 @@ $("#btnCfg").onclick = async e => {
   finally { b.disabled = false; }
 };
 
+function toggleProxyFields() {
+  const isCustom = $("#cfgProxyMode")?.value === "custom";
+  if ($("#cfgProxyCustomFields")) $("#cfgProxyCustomFields").style.display = isCustom ? "" : "none";
+}
+if ($("#cfgProxyMode")) $("#cfgProxyMode").onchange = toggleProxyFields;
+
 $("#btnSaveSettings").onclick = async e => {
   const b = e.currentTarget; b.disabled = true; b.textContent = "保存中…";
   try {
+    const proxyMode = $("#cfgProxyMode").value;
+    const proxyHost = $("#cfgProxyHost").value.trim();
+    const proxyPort = Number($("#cfgProxyPort").value) || 0;
     const payload = {
       strategy: $("#cfgFullStrategy").value,
       sessionAffinity: $("#cfgFullAffinity").checked,
@@ -2120,6 +2351,13 @@ $("#btnSaveSettings").onclick = async e => {
       pruneKeepRecentTools: +$("#cfgFullPruneKeep").value,
       defaultEffort: $("#cfgFullEffort").value,
       pricePerMillionTokens: +$("#cfgFullPrice").value,
+      domainBlacklist: $("#cfgFullBlacklist").value.split(/[\s,;，；]+/).map(s => s.trim().replace(/^@+/, '')).filter(Boolean),
+      upstreamProxy: {
+        mode: proxyMode,
+        protocol: $("#cfgProxyProto").value,
+        host: proxyHost,
+        port: proxyPort,
+      },
     };
     await api("/v1/pool", { method: "POST", body: JSON.stringify(payload) });
     toast("所有系统配置已成功保存，即时生效！");
@@ -2141,13 +2379,34 @@ $("#btnResetSettings").onclick = () => {
   $("#cfgFullPruneKeep").value = 4;
   $("#cfgFullEffort").value = "max";
   $("#cfgFullPrice").value = 0;
+  $("#cfgFullBlacklist").value = "";
+  $("#cfgProxyMode").value = "auto";
+  $("#cfgProxyProto").value = "http";
+  $("#cfgProxyHost").value = "";
+  $("#cfgProxyPort").value = "";
+  toggleProxyFields();
   toast("已填入推荐值，点「保存全部设置」后生效");
 };
 
 $("#selAll").onchange = e => {
   const st = S.status; if (!st) return;
-  st.accounts.filter(matches).forEach(a => e.target.checked ? S.sel.add(a.id) : S.sel.delete(a.id));
+  const { pageItems } = paginate(st.accounts.filter(matches), S.pagePool, 20);
+  pageItems.forEach(a => e.target.checked ? S.sel.add(a.id) : S.sel.delete(a.id));
   renderCards();
+};
+$("#btnEnableSel").onclick = async () => {
+  const ids = [...S.sel];
+  if (!ids.length) return;
+  if (!confirm("启用已选的 " + ids.length + " 个账号？（会同时清零冷却与连败计数）")) return;
+  const rs = await Promise.allSettled(ids.map(id =>
+    api("/v1/accounts/" + encodeURIComponent(id), {
+      method: "PATCH",
+      body: JSON.stringify({ enabled: true, sessionInvalid: false, clearError: true })
+    })));
+  const bad = rs.filter(r => r.status === "rejected");
+  toast(bad.length ? "启用 " + (ids.length - bad.length) + " 个，失败 " + bad.length + "：" + bad[0].reason.message
+                   : "已启用 " + ids.length + " 个账号", !!bad.length);
+  S.sel.clear(); await load(true);
 };
 $("#btnDelSel").onclick = async () => {
   if (!confirm("删除已选的 " + S.sel.size + " 个账号？")) return;
@@ -2160,10 +2419,13 @@ $("#btnDelSel").onclick = async () => {
   S.sel.clear(); await load(true);
 };
 $("#btnClearAllCd").onclick = async () => {
-  if (!confirm("确定要清空所有账号的冷却与连续失败状态吗？")) return;
+  if (!confirm("确定要清空所有账号的冷却、429 耗尽、失效标记与连续失败状态吗？")) return;
   try {
-    const r = await api("/v1/accounts/clear-cooldowns", { method: "POST" });
-    toast("✅ 已清空 " + (r.cleared || 0) + " 个账号的冷却状态！");
+    const r = await api("/v1/accounts/clear-cooldowns", {
+      method: "POST",
+      body: JSON.stringify({ clearExhausted: true, force: true })
+    });
+    toast("✅ 已重置 " + (r.cleared || 0) + " 个账号的受限与冷却状态！");
     await load(true);
   } catch (e) {
     toast("❌ " + e.message, true);
@@ -2180,6 +2442,7 @@ $("#grid").addEventListener("click", async e => {
   if (e.target.classList.contains("ck")) {
     e.target.checked ? S.sel.add(id) : S.sel.delete(id);
     $("#selInfo").textContent = S.sel.size ? "已选 " + S.sel.size + " 个" : "";
+    $("#btnEnableSel").style.display = S.sel.size ? "" : "none";
     $("#btnDelSel").style.display = S.sel.size ? "" : "none";
     return;
   }
@@ -2195,21 +2458,31 @@ $("#grid").addEventListener("click", async e => {
   if (act === "quota") {
     e.target.disabled = true; const old = e.target.textContent; e.target.textContent = "查询中…";
     try {
-      const r = await api("/v1/accounts/" + encodeURIComponent(id) + "/quota", { method: "POST", body: "{}" });
+      const r = await api("/v1/accounts/" + encodeURIComponent(id) + "/quota", {
+        method: "POST",
+        body: JSON.stringify({ force: true })
+      });
       const q = r.quota || {};
       const u5 = q["5h"]?.utilization, u7 = q["7d"]?.utilization;
-      toast("✅ 额度已上报：5h " + (u5 == null ? "—" : Math.round(u5 * 100) + "%") +
-        " / 7d " + (u7 == null ? "—" : Math.round(u7 * 100) + "%") +
-        (r.rate_limits?.tier ? " · " + r.rate_limits.tier : ""));
+      const source = r.cached ? "上次额度记录" + (r.as_of ? "（" + dt(r.as_of) + "）" : "") : "额度已更新";
+      const probe = r.probe_model ? ` · 探测模型 ${r.probe_model}` : "";
+      const reading = r.ok ? `${source}${probe} · 5h 已用 ${pctText(u5)} / 7d 已用 ${pctText(u7)}` : "暂无额度读数";
+      const gate = r.upstream_backoff?.state;
+      const access = r.cached ? (gate && gate !== "open" ? "全池边缘/并发瞬时限流退避中（账号仍有额度，非 429 配额耗尽），实时查询已暂停" : "账号暂不可用，实时查询已暂停") : "";
+      toast([reading, access].filter(Boolean).join(" · "));
       await load(true);
     } catch (ex) { toast("❌ " + ex.message, true); }
     finally { e.target.disabled = false; e.target.textContent = old; }
   }
   if (act === "test") {
-    e.target.disabled = true; const old = e.target.textContent; e.target.textContent = "测试中…";
+    e.target.disabled = true; const old = e.target.textContent; e.target.textContent = "测活中…";
+    const testModel = $("#testModelSel")?.value || "claude-sonnet-5-5";
     try {
-      const r = await api("/v1/accounts/" + encodeURIComponent(id) + "/test");
-      toast("✅ 登录态有效 · org " + String(r.org || "").slice(0, 12) + (r.plan ? " · " + r.plan : ""));
+      const r = await api("/v1/accounts/" + encodeURIComponent(id) + "/test?model=" + encodeURIComponent(testModel));
+      const ms = r.latency_ms != null ? ` (${r.latency_ms}ms)` : "";
+      const reply = r.reply ? " · 回复：" + String(r.reply).slice(0, 40) : "";
+      toast(`✅ 测活通过 [${r.model || testModel}]${ms} · org ${String(r.org || "").slice(0, 12)}${reply}`);
+      await load(true);
     } catch (ex) { toast("❌ " + ex.message, true); }
     finally { e.target.disabled = false; e.target.textContent = old; }
   }
@@ -2237,15 +2510,28 @@ $("#grid").addEventListener("click", async e => {
     $("#accTitle").textContent = "编辑账号";
     $("#fLabel").value = a.label || "";
     $("#fKey").value = "";                        // 不回填打码值；留空 = 不修改 sessionKey
-    $("#fKey").placeholder = "留空则不修改（当前 " + (a.session_key || "—") + "）";
+    $("#fKey").placeholder = "留空保持不变";
     $("#fOrg").value = a.org || "";
     $("#maskAcc").classList.add("on");
   }
   if (act === "uncd") {
-    try { await api("/v1/accounts/" + encodeURIComponent(id),
-      { method: "PATCH", body: JSON.stringify({ cooldownUntil: 0 }) });
-      S.cd.set(id, 0); a.cooldown_remaining_s = 0; toast("冷却已清零"); renderCards();
+    try {
+      await api("/v1/accounts/" + encodeURIComponent(id), {
+        method: "PATCH",
+        body: JSON.stringify({ cooldownUntil: 0, clearExhausted: true, sessionInvalid: false, clearError: true })
+      });
+      S.cd.set(id, 0); a.cooldown_remaining_s = 0;
+      toast("已清零冷却与异常/耗尽状态");
+      await load(true);
     } catch (ex) { toast(ex.message, true); }
+  }
+  if (act === "openweb") {
+    e.target.disabled = true; const old = e.target.textContent; e.target.textContent = "打开中…";
+    try {
+      const r = await api("/v1/accounts/" + encodeURIComponent(id) + "/open-web", { method: "POST", body: "{}" });
+      toast("🌐 " + (r.message || "已在浏览器打开官方网页端"));
+    } catch (ex) { toast("🌐 " + ex.message, true); }
+    finally { e.target.disabled = false; e.target.textContent = old; }
   }
   if (act === "cfpass") {
     try {
@@ -2292,21 +2578,6 @@ $("#btnLookupGo").onclick = async e => {
   } finally { b.disabled = false; b.textContent = "查询"; }
 };
 
-async function copyText(text, successMsg) {
-  try {
-    await navigator.clipboard.writeText(text);
-    toast(successMsg);
-  } catch {
-    const ta = document.createElement("textarea");
-    ta.value = text;
-    document.body.appendChild(ta);
-    ta.select();
-    document.execCommand("copy");
-    document.body.removeChild(ta);
-    toast(successMsg);
-  }
-}
-
 /* ---------------- 批量导入 sessionKey ---------------- */
 window.closeBatchImport = () => $("#maskBatchImport").classList.remove("on");
 $("#maskBatchImport").addEventListener("click", e => { if (e.target.id === "maskBatchImport") closeBatchImport(); });
@@ -2340,7 +2611,7 @@ $("#btnImportKeysStart").onclick = async () => {
       body: JSON.stringify({ text, onConflict: skip ? "skip" : "update" })
     });
     $("#batchProgressTitle").textContent = "✅ 批量导入完成！";
-    $("#batchProgressDetail").innerHTML = `共解析 <b>${r.total}</b> 条 ｜ 新增 <b>${r.imported}</b> ｜ 更新 <b>${r.updated}</b> ｜ 跳过 <b>${r.skipped}</b> ｜ 失败 <b>${r.failed}</b>`
+    $("#batchProgressDetail").innerHTML = `共解析 <b>${Number(r.total) || 0}</b> 条 ｜ 新增 <b>${Number(r.imported) || 0}</b> ｜ 更新 <b>${Number(r.updated) || 0}</b> ｜ 跳过 <b>${Number(r.skipped) || 0}</b> ｜ 失败 <b>${Number(r.failed) || 0}</b>`
       + (r.errors?.length ? `<br><span style="color:var(--red)">失败示例: ${esc(r.errors[0].error)}</span>` : "");
     toast(`批量导入完成：新增 ${r.imported}，更新 ${r.updated}，跳过 ${r.skipped}` + (r.failed ? `，失败 ${r.failed}` : ""), r.failed > 0);
     await load(true);
@@ -2392,7 +2663,7 @@ async function loadKeys() {
 
 function renderKeys() {
   if (!K.list.length) {
-    $("#kRows").innerHTML = '<tr><td colspan="9" class="empty">还没有 Key，点右上「＋ 新建 Key」</td></tr>';
+    $("#kRows").innerHTML = '<tr><td colspan="11" class="empty">还没有 Key，点右上「＋ 新建 Key」</td></tr>';
     $("#pageKeys").innerHTML = '';
     return;
   }
@@ -2404,29 +2675,45 @@ function renderKeys() {
     if (k.enabled === false) { state = "已停用"; color = "#94a3b8"; }
     else if (k.expired) { state = "已过期"; color = "#dc2626"; }
     else if (k.quota_exhausted) { state = "额度用尽"; color = "#dc2626"; }
-    const quota = q.limitTokens > 0
-      ? nfmt(q.usedTokens) + " / " + nfmt(q.limitTokens)
+    const limitTokens = Number(q.limitTokens) || 0;
+    const limitRequests = Number(q.limitRequests) || 0;
+    const usedRequests = Number(q.usedRequests) || 0;
+    const quota = limitTokens > 0
+      ? nfmt(q.usedTokens) + " / " + nfmt(limitTokens)
       : nfmt(q.usedTokens) + " / 不限";
-    const reqLine = q.limitRequests > 0
-      ? '<br><span class="hsub">请求 ' + q.usedRequests + "/" + q.limitRequests + "</span>" : "";
+    const reqLine = limitRequests > 0
+      ? '<br><span class="hsub">请求 ' + usedRequests + "/" + limitRequests + "</span>" : "";
     const roleBadge = k.role === 'admin'
       ? '<span class="chip" style="background:#eff6ff;color:#1d4ed8;font-weight:600;border:1px solid #bfdbfe" title="拥有全权管理权限，可登录 WebUI 及调用 API">👑 管理 Key</span>'
       : '<span class="chip" style="background:#f8fafc;color:#475569;border:1px solid #e2e8f0" title="普通调用 Key，仅限调用 API 推理接口，无权操作 WebUI">⚡ 普通调用</span>';
+    // 接口权限标签：开启高亮，关闭灰显
+    const permChip = (on, text, tip) => '<span class="chip" style="' + (on
+      ? "background:#ecfdf5;color:#047857;border-color:#a7f3d0;font-weight:700"
+      : "background:#f8fafc;color:#94a3b8;border-color:#e2e8f0;text-decoration:line-through") +
+      '" title="' + esc(tip) + (on ? "：已允许" : "：未允许") + '">' + esc(text) + "</span>";
+    const permCell = '<div style="display:flex;gap:4px;flex-wrap:wrap">' +
+      permChip(k.hostedTools === true, "🧩 托管工具", "托管工具（MCP / skills / tool_search）") +
+      permChip(k.webFetch === true, "🌐 网页抓取", "网页抓取（/v1/tools/fetch）") + "</div>";
+    const rpmVal = Number(k.rpm) || 0;
+    const tpmVal = Number(k.tpm) || 0;
+    const rpmCur = Number(k.rpm_current) || 0;
+    const tpmCur = Number(k.tpm_current) || 0;
     return "<tr>" +
       '<td class="namecell">' + esc(k.name) + "</td>" +
       '<td>' + roleBadge + '</td>' +
+      '<td>' + permCell + '</td>' +
       '<td><code style="font-size:11.5px">' + esc(k.key_masked) + "</code></td>" +
       '<td><b style="color:' + color + '">' + state + "</b></td>" +
       '<td style="white-space:nowrap">' + quota + reqLine + "</td>" +
-      "<td>" + fmtDate(k.expiresAt) + "</td>" +
+      "<td>" + esc(fmtDate(k.expiresAt)) + "</td>" +
       '<td class="namecell">' + (k.models && k.models.length ? esc(k.models.join(", ")) : "全部") + "</td>" +
-      "<td>" + (k.rpm || "∞") + " / " + (k.tpm || "∞") +
-        '<br><span class="hsub">当前 ' + k.rpm_current + "/" + k.tpm_current + "</span></td>" +
+      "<td>" + (rpmVal || "∞") + " / " + (tpmVal || "∞") +
+        '<br><span class="hsub">当前 ' + rpmCur + "/" + tpmCur + "</span></td>" +
       '<td class="namecell">' + (k.ipWhitelist && k.ipWhitelist.length ? esc(k.ipWhitelist.join(", ")) : "不限") + "</td>" +
       '<td style="white-space:nowrap">' +
-        '<button class="btn sm" data-kact="edit" data-id="' + k.id + '">✏️</button> ' +
-        '<button class="btn sm" data-kact="reset" data-id="' + k.id + '" title="清零已用量">↺</button> ' +
-        '<button class="btn sm danger" data-kact="del" data-id="' + k.id + '">🗑</button>' +
+        '<button class="btn sm" data-kact="edit" data-id="' + esc(k.id) + '">✏️</button> ' +
+        '<button class="btn sm" data-kact="reset" data-id="' + esc(k.id) + '" title="清零已用量">↺</button> ' +
+        '<button class="btn sm danger" data-kact="del" data-id="' + esc(k.id) + '">🗑</button>' +
       "</td></tr>";
   }).join("");
   $("#pageKeys").innerHTML = renderPaginationBar(pg, "window.goKeysPage");
@@ -2452,6 +2739,10 @@ function openKey(id) {
   $("#kIps").value = k && k.ipWhitelist ? k.ipWhitelist.join(",") : "";
   $("#kEnabledRow").style.display = k ? "" : "none";
   if (k) $("#kEnabled").checked = k.enabled !== false;
+  // 接口权限开关：GET /v1/keys 返回有效布尔值；拿不到时按角色缺省（admin 勾选 / inference 不勾选）
+  const permDefault = $("#kRole").value === "admin";
+  $("#kHostedTools").checked = k && typeof k.hostedTools === "boolean" ? k.hostedTools : permDefault;
+  $("#kWebFetch").checked = k && typeof k.webFetch === "boolean" ? k.webFetch : permDefault;
   $("#maskKeyEdit").classList.add("on");
   $("#kName").focus();
 }
@@ -2463,6 +2754,8 @@ async function saveKey() {
   const body = {
     name: $("#kName").value.trim() || "未命名",
     role: $("#kRole").value || "inference",
+    hostedTools: $("#kHostedTools").checked,
+    webFetch: $("#kWebFetch").checked,
     quota: {
       limitTokens: +$("#kLimitTokens").value || 0,
       limitRequests: +$("#kLimitRequests").value || 0,
@@ -2526,6 +2819,12 @@ $("#btnCloseCreatedKey").onclick = closeCreatedKeyModal;
 $("#maskKeyCreated").addEventListener("click", e => { if (e.target.id === "maskKeyCreated") closeCreatedKeyModal(); });
 
 $("#btnKeyNew").onclick = () => openKey(null);
+// 切换角色：两个权限开关重置为该角色默认值（admin 勾选 / inference 不勾选），之后可手动改
+$("#kRole").addEventListener("change", () => {
+  const on = $("#kRole").value === "admin";
+  $("#kHostedTools").checked = on;
+  $("#kWebFetch").checked = on;
+});
 $("#btnKeyRefresh").onclick = () => loadKeys().then(() => toast("已刷新"));
 $("#btnKeyEditSave").onclick = saveKey;
 $("#maskKeyEdit").addEventListener("click", e => { if (e.target.id === "maskKeyEdit") closeKey(); });
@@ -2558,7 +2857,7 @@ async function loadOperations() {
   try {
     const r = await api('/v1/operations?' + qs);
     for (const field of ['Total', 'Today', 'Success', 'Failed']) {
-      $('#opStat' + field).textContent = r.stats?.[field.toLowerCase()] || 0;
+      $('#opStat' + field).textContent = Number(r.stats?.[field.toLowerCase()]) || 0;
     }
     S.ops = r.items || [];
     renderOperationsTable();

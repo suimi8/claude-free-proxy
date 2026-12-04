@@ -5,7 +5,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { extractPseudoToolCalls, findToolCallTrigger } from './pseudo-tools.mjs';
+import { extractPseudoToolCalls, findToolCallTrigger, isInsideCodeFence } from './pseudo-tools.mjs';
 
 /**
  * 背压感知写入函数：支持当写缓冲区打满时等待 drain 事件，并在连接关闭或异常时快速中断
@@ -56,6 +56,16 @@ export function mapStopReason(r) {
  */
 export function newChatId() {
   return `chatcmpl-${randomUUID()}`;
+}
+
+/**
+ * 从上游请求体的 tools 列表提取声明的工具名白名单
+ * @param {Array<{name: string}>|null} tools
+ * @returns {string[]|null} tools 为 null/undefined 时返回 null（表示无工具声明信息，不做过滤）
+ */
+export function declaredNamesOf(tools) {
+  if (tools == null) return null;
+  return tools.map(t => t?.name).filter(Boolean);
 }
 
 /**
@@ -116,9 +126,11 @@ export function ant2oaiText(result, model, ctx) {
  *
  * @param {AsyncIterable} events
  * @param {object} ctx
+ * @param {string[]|null} [declaredNames] 请求声明的工具名白名单；缺省时取 ctx._tools（runCompletion 写入）。
+ *   两者都没有（null）时不过滤；空数组表示请求未声明工具，正文伪工具标记不转换。
  * @returns {Promise<{text: string, toolCalls: Array, stop: string|null, model: string|null, id: string|null, limit: any, reasoning: string}>}
  */
-export async function collect(events, ctx) {
+export async function collect(events, ctx, declaredNames) {
   let text = '';
   const thoughtBlocks = new Map();
   const toolCalls = [];
@@ -172,7 +184,7 @@ export async function collect(events, ctx) {
 
   // 兜底补救：如果模型在正文中输出了伪工具指令/XML调用且上游没出原生 tool_use，自动转换
   if (toolCalls.length === 0 && text) {
-    const extracted = extractPseudoToolCalls(text);
+    const extracted = extractPseudoToolCalls(text, declaredNames !== undefined ? declaredNames : declaredNamesOf(ctx?._tools));
     if (extracted.toolCalls.length > 0) {
       console.log(`[tool_fallback] (非流式) 拦截到模型正文输出伪工具/XML指令，已自动转换为 ${extracted.toolCalls.length} 个原生 tool_calls`);
       return {
@@ -287,14 +299,17 @@ export async function streamToClient(res, run, model, chatId, includeUsage = fal
   let stop = null;
   let accumulatedText = '';
   let sentTextLength = 0;
+  let ignoredTriggerUntil = 0;
   let pseudoToolMode = false;
   let finishedToolEmitted = false;
   const SAFE_WINDOW = 25;
+  // 仅当请求声明了同名工具时才把正文伪工具标记转成 tool_calls；run 不带 upBody 时不过滤
+  const declaredNames = run?.upBody ? declaredNamesOf(run.upBody.tools) : null;
 
   const flushFallbackToolsIfNeeded = async () => {
     if (aborted || slot.size > 0 || finishedToolEmitted) return;
     if (pseudoToolMode || findToolCallTrigger(accumulatedText) !== -1) {
-      const extracted = extractPseudoToolCalls(accumulatedText);
+      const extracted = extractPseudoToolCalls(accumulatedText, declaredNames);
       if (extracted.toolCalls.length > 0) {
         console.log(`[tool_fallback] (流式) 拦截到模型输出伪工具/XML指令，已自动下发 ${extracted.toolCalls.length} 个原生 tool_calls 给客户端`);
         if (extracted.cleanText.length > sentTextLength) {
@@ -352,12 +367,26 @@ export async function streamToClient(res, run, model, chatId, includeUsage = fal
       }
       if (ev.type === 'content_block_delta') {
         if (d.type === 'text_delta') {
-          accumulatedText += (d.text || '');
+          const piece = d.text || '';
+          const from = Math.max(ignoredTriggerUntil, accumulatedText.length - SAFE_WINDOW);
+          accumulatedText += piece;
           if (slot.size === 0) {
             if (pseudoToolMode) {
               // 处于伪工具拦截状态，静默缓冲，不向客户端发 content
             } else {
-              const toolIdx = findToolCallTrigger(accumulatedText);
+              let toolIdx = -1;
+              let scanFrom = from;
+              while (scanFrom < accumulatedText.length) {
+                const rel = findToolCallTrigger(accumulatedText.slice(scanFrom));
+                if (rel === -1) break;
+                const absIdx = scanFrom + rel;
+                if (!isInsideCodeFence(accumulatedText, absIdx)) {
+                  toolIdx = absIdx;
+                  break;
+                }
+                ignoredTriggerUntil = Math.max(ignoredTriggerUntil, absIdx + 1);
+                scanFrom = absIdx + 1;
+              }
               if (toolIdx !== -1) {
                 pseudoToolMode = true;
                 if (toolIdx > sentTextLength) {
@@ -375,7 +404,7 @@ export async function streamToClient(res, run, model, chatId, includeUsage = fal
               }
             }
           } else {
-            const ok = await chunk({ content: d.text });
+            const ok = await chunk({ content: piece });
             if (!ok) { aborted = true; break; }
           }
         } else if (d.type === 'input_json_delta') {

@@ -5,21 +5,40 @@ import { createReleaseChecker } from './github-releases.mjs';
 import { downloadUpdate, stageUpdate } from './update-package.mjs';
 
 export const codeRoot = fileURLToPath(new URL('../', import.meta.url));
-export function createUpdateService() {
+export function createUpdateService({ drainMaxMs: customDrainMaxMs } = {}) {
   const checker = createReleaseChecker();
   const managed = !!(process.send && process.env.GATEWAY_UPDATES_DIR && fs.existsSync(path.join(codeRoot,'release-integrity.json')));
   let phase = 'idle', detail = process.env.GATEWAY_UPDATE_RESULT || '', busy = false, active = 0, onDrained;
+  let drainTimer = null, needsFullUpgrade = false;
+  const drainMaxMs = (() => {
+    const raw = customDrainMaxMs ?? process.env.DRAIN_MAX_MS;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : 30_000;
+  })();
   let progress = { step: 0, total_steps: 4, pct: 0, label: '', bytes_curr: 0, bytes_total: 0 };
-  function settled() {
-    if (phase === 'draining' && active === 0 && onDrained) {
+  function clearDrainTimer() {
+    if (drainTimer) {
+      clearTimeout(drainTimer);
+      drainTimer = null;
+    }
+  }
+  function finishDrain() {
+    clearDrainTimer();
+    if (onDrained) {
       const callback = onDrained;
       onDrained = null;
       callback();
     }
   }
+  function settled() {
+    if (phase === 'draining' && active === 0 && onDrained) {
+      finishDrain();
+    }
+  }
   function enter() {
-    // 坚决不因处于 draining 状态而拒绝请求返回 503！
-    // 只要当前进程仍在运行，所有在途和新请求都继续正常受理并平滑处理
+    // 进入排空后立即拒绝新非控制面请求，避免新连接不断为旧进程续命；
+    // 已在途请求由 drainMaxMs 超时兜底回收。
+    if (phase === 'draining') return null;
     active++;
     let done = false;
     return () => {
@@ -37,13 +56,13 @@ export function createUpdateService() {
       }
     };
   }
-  function status() { return { ...checker.snapshot(), managed, phase, detail, active, progress }; }
+  function status() { return { ...checker.snapshot(), managed, phase, detail, active, progress, needsFullUpgrade }; }
   async function install() {
     if (busy) throw Object.assign(Error('更新正在进行'),{status:409});
     if (!managed) throw Object.assign(Error('请通过启动器或 Compose 启动服务以安装更新'),{status:409});
     const asset = checker.asset();
     if (!checker.snapshot().available || !asset) throw Object.assign(Error('当前没有已校验的可安装版本，请检查更新'),{status:409});
-    busy = true; phase = 'downloading'; detail = '';
+    busy = true; phase = 'downloading'; detail = ''; needsFullUpgrade = false;
     progress = { step: 1, total_steps: 4, pct: 5, label: '正在准备下载更新包...', bytes_curr: 0, bytes_total: asset.size };
     void (async () => {
       try {
@@ -62,6 +81,7 @@ export function createUpdateService() {
         progress = { step: 3, total_steps: 4, pct: 85, label: '更新就绪，联系主进程平滑交接...', bytes_curr: asset.size, bytes_total: asset.size };
         await new Promise((resolve,reject) => process.send({type:'activate',...next}, err=>err?reject(err):resolve()));
       } catch (e) {
+        needsFullUpgrade = e.code === 'DEPS_CHANGED' || e.code === 'LAUNCHER_CHANGED';
         detail = /^(运行文件|新版运行|更新包|不支持|更新文件)/.test(e.message) ? e.message : '准备更新失败，请检查网络和数据目录写权限';
         phase = 'failed'; busy = false;
         progress = { step: 0, total_steps: 4, pct: 0, label: '更新失败: ' + detail, bytes_curr: 0, bytes_total: 0 };
@@ -70,8 +90,10 @@ export function createUpdateService() {
     return status();
   }
   return {status, install, enter, check:async()=>{await checker.check(true);return status();},
-    start:()=>{if(process.env.GATEWAY_UPDATE_CHECK !== '0') checker.start();},close:()=>checker.close(),
+    start:()=>{if(process.env.GATEWAY_UPDATE_CHECK !== '0') checker.start();},
+    close:()=>{ clearDrainTimer(); onDrained = null; checker.close(); },
     drain(callback){
+      clearDrainTimer();
       phase = 'draining';
       progress = {
         step: 4, total_steps: 4, pct: 95,
@@ -80,8 +102,28 @@ export function createUpdateService() {
       };
       onDrained = callback;
       settled();
+      if (onDrained) {
+        drainTimer = setTimeout(() => {
+          drainTimer = null;
+          if (phase === 'draining' && onDrained) {
+            console.warn(`[update] 排空超时 (${drainMaxMs}ms)，仍有 ${active} 个在途请求未结束，强制执行切换回调`);
+            progress = {
+              step: 4, total_steps: 4, pct: 98,
+              label: `排空超时，强制切入新版本（剩余 ${active} 个连接将被回收）...`,
+              bytes_curr: 0, bytes_total: 0
+            };
+            finishDrain();
+          }
+        }, drainMaxMs);
+        drainTimer.unref?.();
+      }
     },
-    refuse(){phase='failed';busy=false;detail='启动器未接受此次更新';},
+    refuse(){
+      clearDrainTimer();
+      onDrained = null;
+      phase='failed';busy=false;needsFullUpgrade=true;detail='启动器未接受此次更新';
+      progress={step:0,total_steps:4,pct:0,label:'更新失败: '+detail,bytes_curr:0,bytes_total:0};
+    },
   };
 }
 

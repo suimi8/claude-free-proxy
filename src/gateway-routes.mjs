@@ -15,6 +15,35 @@ import { createHash, randomUUID } from 'node:crypto';
 import { extractPseudoToolCalls, findToolCallTrigger } from './pseudo-tools.mjs';
 import { classify, webHeaders } from './claude-web-client.mjs';
 import { DEFAULT_BASE, DEFAULT_UA } from './accounts.mjs';
+import { wrapRunWithHostedTools } from './tool-loop.mjs';
+import { safeWrite } from './chat-protocol.mjs';
+import { getResponse } from './responses-api.mjs';
+import { isLoopbackIp, validateHost } from './http-auth.mjs';
+import { createFailureLimiter } from './rate-limit.mjs';
+import { recordUpstreamRateLimit, retryAfterSeconds, upstreamBackoffFor } from './upstream-backoff.mjs';
+import { probeQuota } from './quota-probe.mjs';
+import { applySharedProxyConfig, normalizeProxyConfig, resolveProxyDetails, redactProxyUrl } from './network-optimizer.mjs';
+
+function effectiveProxySummary() {
+  const info = resolveProxyDetails();
+  return {
+    mode: info.mode,
+    source: info.source,
+    url: typeof info.url === 'string' ? redactProxyUrl(info.url) : '',
+    label: info.label,
+    bypass_warning: !!info.bypass_warning,
+  };
+}
+
+// 请求体大小分级：推理路由保持 readBody 默认的 64MB（图片 base64 需要）；管理/工具路由收紧
+const ADMIN_BODY_LIMIT = 1 * 1024 * 1024;        // 普通管理路由与 tools 路由
+const ADMIN_IMPORT_BODY_LIMIT = 8 * 1024 * 1024;  // batch-import / accounts POST（批量凭据文本）
+
+// 认证失败限速：1 分钟内同一 IP 失败 10 次 → 封禁 5 分钟（回环地址豁免）
+const AUTH_FAIL_LIMITER = createFailureLimiter({ windowMs: 60_000, max: 10, blockMs: 300_000 });
+
+// WebUI 含大量内联 script/style，故 script/style 保留 'unsafe-inline'
+const CSP_HEADER = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'";
 
 export const COMPLETION_APIS = new Map([
   ['/v1/chat/completions', 'chat.completions'],
@@ -34,6 +63,60 @@ export const INFERENCE_ROUTES = new Set([
   '/v1/tools/search', '/tools/search', '/v1/search', '/search',
   '/v1/tools/fetch', '/tools/fetch', '/v1/fetch', '/fetch',
 ]);
+
+const RESPONSES_ITEM_RE = /^\/v1\/responses\/[^/]+$/;
+
+function isResponsesItemRequest(req, pathname) {
+  return req.method === 'GET' && RESPONSES_ITEM_RE.test(pathname);
+}
+
+function defaultErrorStatus(e) {
+  if (!e) return 500;
+  if (e.name === 'AbortError') return 499;
+  return e.status >= 400 && e.status < 600 ? e.status : 500;
+}
+
+/**
+ * 归纳 429 限流原因，区分边缘限流、配额耗尽、并发限流与全局退避，供日志与管理提示使用。
+ */
+function describe429(err, isInference = false) {
+  const msg = String(err?.message || '');
+  if (err?.code === 'UPSTREAM_RATE_BACKOFF') {
+    return {
+      category: 'global_backoff',
+      label: '全局退避',
+      hint: '上游处于全局 429 退避期，请按 Retry-After 等待',
+    };
+  }
+  if (err?.kind === 'concurrency') {
+    return {
+      category: 'concurrency',
+      label: '并发限流',
+      hint: '上游并发已满，请按 Retry-After 等待',
+    };
+  }
+  if (err?.resetsAt > Date.now()) {
+    const claim = err.reason ? `（${err.reason}）` : '';
+    return {
+      category: 'quota_exhausted',
+      label: err.reason ? `配额耗尽(${err.reason})` : '配额耗尽',
+      hint: `上游配额窗口未恢复${claim}，请按 Retry-After 等待`,
+    };
+  }
+  if (/no eligible account/i.test(msg)) {
+    return {
+      category: 'pool_unavailable',
+      label: '无可用账号',
+      // 不对外透露账号池规模与耗尽情况
+      hint: isInference ? 'Service busy, please retry later' : '账号池暂无可用账号（冷却或配额耗尽中）',
+    };
+  }
+  return {
+    category: 'edge_rate_limit',
+    label: '边缘限流',
+    hint: '上游触发边缘限流/瞬时频控，请按 Retry-After 等待',
+  };
+}
 
 /**
  * 响应 JSON 结果辅助函数
@@ -205,6 +288,133 @@ export function parseImportLines(text) {
  * - ctx.engine: 模型推理与协议引擎 (completionEngine, promptRenderer, responseAdapter, chatProtocol)
  * - ctx.config: 运行配置与环境 (keys, server, publicSettings, isLanExposed, upstream, defaultBase, defaultUa)
  */
+// ---------------------------------------------------------------------------
+// 托管工具（代理侧 MCP / load_skill / tool_search）接入
+// ---------------------------------------------------------------------------
+// 客户端请求体 -> 客户端自己声明的工具名集合（在追加托管工具之前记录）
+const CLIENT_TOOL_NAMES = new WeakMap();
+
+function clientToolNamesOf(body) {
+  return (Array.isArray(body?.tools) ? body.tools : [])
+    .map((t) => t?.name || t?.function?.name)
+    .filter(Boolean);
+}
+
+/**
+ * 按 Key 的能力开关（KEYS.hostedToolsAllowed / webFetchAllowed，由 config.mjs 提供）判定是否放行
+ * - 未提供该函数（旧版 context / 测试）→ 放行
+ * - 旧版 env Key（LEGACY_KEY_OBJ）在 config.json 里没有记录、无处配置开关 → 沿用升级前行为（放行）
+ * - 判定抛错 → 拒绝
+ */
+function keyToolAllowed(keys, req, legacyKeyObj, fnName) {
+  if (typeof keys?.[fnName] !== 'function') return true;
+  const k = req?.apiKey;
+  if (k && legacyKeyObj && k === legacyKeyObj) return true;
+  try {
+    return keys[fnName](k) !== false;
+  } catch (e) {
+    console.warn(`[auth] Key 能力判定(${fnName})异常，按拒绝处理:`, String(e?.message || e).slice(0, 200));
+    return false;
+  }
+}
+
+/** 当前 Key 是否允许使用托管工具 */
+function hostedToolsAllowedFor(req, keys, legacyKeyObj) {
+  return keyToolAllowed(keys, req, legacyKeyObj, 'hostedToolsAllowed');
+}
+
+async function attachHostedTools(hosted, body) {
+  if (!hosted?.enabled || !body) return;
+  // 先记录客户端声明的工具名：即便后续注入失败，代理也不能"代执行"与客户端同名的工具
+  if (!CLIENT_TOOL_NAMES.has(body)) CLIENT_TOOL_NAMES.set(body, new Set(clientToolNamesOf(body)));
+  try {
+    const extra = await hosted.declarations();
+    if (extra.length) {
+      const existing = (Array.isArray(body.tools) ? body.tools : [])
+        .map((t) => t?.name || t?.function?.name)
+        .filter(Boolean);
+      const existingSet = new Set(existing);
+      const lastSeg = (n) => n.slice(n.lastIndexOf('__') + 2).toLowerCase();
+      const existingSegs = new Set(existing.map(lastSeg));
+      // 同名或同"工具段"已由客户端声明时跳过，避免同一能力重复声明
+      const kept = extra.filter((t) => !existingSet.has(t.name) && !existingSegs.has(lastSeg(t.name)));
+      if (kept.length) body.tools = [...(Array.isArray(body.tools) ? body.tools : []), ...kept];
+      const dropped = extra.length - kept.length;
+      if (dropped > 0) console.log('[hosted] 跳过 ' + dropped + ' 个与客户端声明重复的托管工具');
+    }
+    const section = await hosted.promptSection();
+    if (section && Array.isArray(body.messages)) body.messages.unshift({ role: 'system', content: section });
+  } catch (e) {
+    console.warn('[hosted] 注入托管工具失败:', String(e?.message || e).slice(0, 200));
+  }
+}
+
+function resolveHostedMaxSteps() {
+  const n = Number(process.env.HOSTED_MAX_STEPS);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 6;
+}
+
+function wrapHostedRun(run, { hosted, body, model, g, req, ctx, runCompletionFn, audit = null }) {
+  if (!hosted?.enabled) return run;
+  try {
+    // 客户端自己声明了同名工具时，该工具由客户端执行，代理不拦截
+    const clientNames = CLIENT_TOOL_NAMES.get(body) || new Set(clientToolNamesOf(body));
+    // 托管工具执行审计：执行前记一条 success，抛错时补记一条 failed
+    const logOp = audit?.logOperation;
+    const executeAudited = async (name, args, info) => {
+      if (!logOp) return hosted.execute(name, args, info);
+      let detail = '';
+      try { detail = JSON.stringify(args || {}).slice(0, 200); } catch { detail = String(args).slice(0, 200); }
+      const base = { category: '托管工具', action: name, target: audit.keyLabel, ip: audit.ip, operator: 'hosted' };
+      try {
+        logOp({ ...base, status: 'success', detail });
+      } catch {}
+      try {
+        return await hosted.execute(name, args, info);
+      } catch (e) {
+        try { logOp({ ...base, status: 'failed', detail: `${detail} | 失败: ${String(e?.message || e).slice(0, 160)}` }); } catch {}
+        throw e;
+      }
+    };
+    return wrapRunWithHostedTools(run, {
+      body, ctx,
+      maxSteps: resolveHostedMaxSteps(),
+      isHosted: (name) => !clientNames.has(name) && hosted.isHosted(name),
+      execute: executeAudited,
+      rerun: (nextBody) => runCompletionFn(nextBody, model, g.signal, req, ctx),
+      warn: (msg) => console.warn(msg),
+    });
+  } catch {
+    return run;
+  }
+}
+
+/**
+ * 按当前 Key 的 ACL 决定是否接入托管工具，并准备审计所需上下文
+ * @returns {{hosted: object|null, audit: {logOperation: Function, ip: string, keyLabel: string}|null}}
+ */
+function hostedSetup(srv, req) {
+  const hosted = srv?.hosted || null;
+  if (!hosted?.enabled) return { hosted: null, audit: null };
+  const keys = srv.config?.keys || srv.KEYS;
+  if (!hostedToolsAllowedFor(req, keys, srv.services?.auth?.LEGACY_KEY_OBJ || srv.LEGACY_KEY_OBJ)) {
+    console.log(`[hosted] Key ${req?.apiKey?.id || '-'} 未开通托管工具权限，本次请求不注入托管工具`);
+    return { hosted: null, audit: null };
+  }
+  const logOperation = srv.services?.logs?.logOperation || srv.logOperation || null;
+  if (typeof logOperation !== 'function') return { hosted, audit: null };
+  const getReqIpFn = srv.services?.auth?.getReqIp || srv.getReqIp;
+  const k = req?.apiKey;
+  return {
+    hosted,
+    audit: {
+      logOperation,
+      ip: getReqIpFn ? getReqIpFn(req) : '',
+      keyLabel: k?.id || k?.name || '-',
+    },
+  };
+}
+
 export class ServerContext {
   constructor({ services = {}, engine = {}, config = {} } = {}) {
     this.services = services;
@@ -459,6 +669,9 @@ export async function handleStatic(req, res, url, context = {}) {
         exhausted_pool: st.exhausted_pool,
         next_restore_at: st.next_restore_at,
         eligible_now: st.eligible_now,
+        local_eligible_now: st.local_eligible_now,
+        upstream_backoff: st.upstream_backoff,
+        waiting_for_upstream: st.waiting_for_upstream,
         per_account_concurrency: st.per_account_concurrency,
         min_quota_remaining: st.min_quota_remaining,
         max_failover: st.max_failover,
@@ -477,6 +690,8 @@ export async function handleStatic(req, res, url, context = {}) {
         exhausted_until: a.exhausted_until,
         exhausted_reason: a.exhausted_reason,
         pool: a.pool,
+        available: a.available,
+        unavailable_reason: a.unavailable_reason,
         ok: a.ok, fail: a.fail, last_error: a.last_error,
         quota_5h: a.quota_5h,
       })),
@@ -492,9 +707,12 @@ export async function handleStatic(req, res, url, context = {}) {
 export async function handleTools(req, res, url, body = null, context = {}, signal = null) {
   const ctx = resolveServerContext(context);
   const sendJson = makeJsonSender(ctx);
-  const parseBody = ctx.readBody || readBody;
+  // tools 路由请求体只有 query / url，收紧到 1MB
+  const parseBodyRaw = ctx.readBody || readBody;
+  const parseBody = r => parseBodyRaw(r, ADMIN_BODY_LIMIT);
   const tools = ctx.services?.tools || ctx.tools || ctx;
   const sig = signal || ctx?.gone?.signal;
+  const keys = ctx.config?.keys || ctx.KEYS;
 
   const isSearchPath = url.pathname === '/v1/tools/search' || url.pathname === '/tools/search'
     || url.pathname === '/v1/search' || url.pathname === '/search';
@@ -543,6 +761,24 @@ export async function handleTools(req, res, url, body = null, context = {}, sign
 
       if (!targetUrl) {
         return sendJson(res, 400, { error: { message: 'url is required', type: 'invalid_request_error' } });
+      }
+
+      // 按 Key 开关：webFetch 关闭的 Key 不允许抓取（旧版 env Key 无处配置开关，沿用旧行为放行）
+      if (!keyToolAllowed(keys, req, ctx.services?.auth?.LEGACY_KEY_OBJ || ctx.LEGACY_KEY_OBJ, 'webFetchAllowed')) {
+        return sendJson(res, 403, { error: { type: 'permission_error', message: 'web fetch disabled for this key' } });
+      }
+
+      // 可选域名白名单：settings.tools.allowedFetchHosts 非空时，仅允许命中条目本身或其子域
+      let hosts;
+      try { hosts = keys?.settings?.()?.tools?.allowedFetchHosts; } catch { hosts = undefined; }
+      if (Array.isArray(hosts) && hosts.length) {
+        let host = '';
+        try { host = new URL(targetUrl).hostname.toLowerCase(); } catch { host = ''; }
+        const list = hosts.filter(x => typeof x === 'string' && x.trim()).map(x => x.trim().toLowerCase());
+        const allowed = host !== '' && list.some(x => host === x || host.endsWith('.' + x));
+        if (!allowed) {
+          return sendJson(res, 403, { error: { type: 'permission_error', message: 'web fetch host not allowed for this gateway' } });
+        }
       }
 
       const fetchWebContent = tools.fetchWebContent || ctx.fetchWebContent;
@@ -608,7 +844,10 @@ export async function handleLogs(req, res, url, context = {}) {
     const accountId = url.searchParams.get('accountId') || '';
     const model = url.searchParams.get('model') || '';
     const USAGE = logs.USAGE || ctx.USAGE;
-    const s = USAGE ? USAGE.summary(range, { accountId, model }) : {};
+    const keys = ctx.config?.keys || ctx.KEYS;
+    let pricePerMillionTokens = 0;
+    try { pricePerMillionTokens = Number(keys?.settings?.()?.pricePerMillionTokens) || 0; } catch {}
+    const s = USAGE ? USAGE.summary(range, { accountId, model, pricePerMillionTokens }) : {};
     const accounts = pool?.status ? pool.status().accounts : (ctx.POOL?.status ? ctx.POOL.status().accounts : []);
     s.accounts_all = (accounts || []).map(a => ({
       id: a.id, label: a.label, enabled: a.enabled,
@@ -616,22 +855,48 @@ export async function handleLogs(req, res, url, context = {}) {
       total_tokens_est: (a.tokens_in_est || 0) + (a.tokens_out_est || 0),
       quota_remaining: a.quota_remaining,
     }));
+    // 落盘的 account_label 已打码（a***@domain），管理端接口用账号池里的真实 label 回填
+    restoreAccountLabels(s.by_account, pool);
+    restoreAccountLabels(s.logs, pool);
     return sendJson(res, 200, s);
   }
 
   // GET /v1/usage/logs: 用量流水日志
   if (req.method === 'GET' && url.pathname === '/v1/usage/logs') {
     const USAGE = logs.USAGE || ctx.USAGE;
-    return sendJson(res, 200, {
-      logs: USAGE ? USAGE.logs({
-        range: url.searchParams.get('range') || 'today',
-        accountId: url.searchParams.get('accountId') || '',
-        limit: +(url.searchParams.get('limit') || 100),
-      }) : [],
-    });
+    const rows = USAGE ? USAGE.logs({
+      range: url.searchParams.get('range') || 'today',
+      accountId: url.searchParams.get('accountId') || '',
+      status: url.searchParams.get('status') || '',
+      q: url.searchParams.get('q') || '',
+      offset: +(url.searchParams.get('offset') || 0),
+      limit: +(url.searchParams.get('limit') || 100),
+    }) : [];
+    restoreAccountLabels(rows, pool);
+    return sendJson(res, 200, { logs: rows });
   }
 
   return false;
+}
+
+/**
+ * 用账号池中的真实 label 回填用量记录里被打码的 account_label（找不到对应账号则保留原值）
+ * @param {Array<{account_id?: string, account_label?: string}>} rows
+ * @param {object} [pool]
+ */
+function restoreAccountLabels(rows, pool) {
+  if (!Array.isArray(rows) || !rows.length) return rows;
+  let byId;
+  try {
+    const list = pool?.accounts ? pool.accounts() : [];
+    if (!Array.isArray(list)) return rows;
+    byId = new Map(list.filter(a => a && a.id && a.label).map(a => [a.id, a.label]));
+  } catch { return rows; }
+  for (const r of rows) {
+    const label = r && byId.get(r.account_id);
+    if (typeof label === 'string' && label) r.account_label = label;
+  }
+  return rows;
 }
 
 // --------------------------------------------------------------------------------
@@ -640,7 +905,10 @@ export async function handleLogs(req, res, url, context = {}) {
 export async function handleAdmin(req, res, url, body = null, context = {}) {
   const ctx = resolveServerContext(context);
   const sendJson = makeJsonSender(ctx);
-  const parseBody = ctx.readBody || readBody;
+  // 管理路由请求体分级：普通路由 1MB，批量导入 / 新增账号 8MB
+  const parseBodyRaw = ctx.readBody || readBody;
+  const parseBody = r => parseBodyRaw(r, ADMIN_BODY_LIMIT);
+  const parseImportBody = r => parseBodyRaw(r, ADMIN_IMPORT_BODY_LIMIT);
   const accounts = ctx.services?.accounts || ctx;
   const pool = ctx.services?.pool || accounts?.pool || ctx.POOL;
   const kyc = ctx.services?.kyc || ctx;
@@ -649,6 +917,11 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
   const auth = ctx.services?.auth || ctx;
   const config = ctx.config || ctx;
   const toMask = accounts?.maskAccount || ctx.maskAccount || maskAccount;
+  const extractSessionKey = acct => {
+    if (acct?.sessionKey) return String(acct.sessionKey).trim();
+    const m = /(?:^|;\s*)sessionKey=([^;\s]+)/i.exec(String(acct?.cookie || ''));
+    return m ? m[1].trim() : '';
+  };
 
   // 1. API Keys 管理路由 (/v1/keys)
   if (url.pathname === '/v1/keys' || url.pathname.startsWith('/v1/keys/')) {
@@ -659,6 +932,18 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
     const keys = config.keys || ctx.KEYS;
     const publicSettingsFn = config.publicSettings || ctx.publicSettings;
     const configFile = config.configFile || ctx.CONFIG_FILE;
+    const logOp = logs.logOperation || ctx.logOperation;
+    const reqIp = (auth.getReqIp || ctx.getReqIp)(req);
+    const keyTarget = k => k?.id || k?.name || kid || '-';
+    const logKey = (action, target, detail) => {
+      if (logOp) logOp({ category: '密钥管理', action, target, status: 'success', detail, ip: reqIp, operator: 'WebUI' });
+    };
+    // hostedTools / webFetch 仅布尔值才透传给 KEYS，其余（缺省/非布尔）一律剔除即忽略
+    const aclAttrs = b => {
+      const out = { ...(b && typeof b === 'object' ? b : {}) };
+      for (const f of ['hostedTools', 'webFetch']) if (typeof out[f] !== 'boolean') delete out[f];
+      return out;
+    };
 
     if (!kid && req.method === 'GET') {
       return sendJson(res, 200, {
@@ -669,20 +954,27 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
     }
     if (!kid && req.method === 'POST') {
       const b = body || await parseBody(req);
-      const k = keys.create(b);
+      const k = keys.create(aclAttrs(b));
+      logKey('创建', keyTarget(k), `名称: ${k.name || '-'}${k.role ? `, 角色: ${k.role}` : ''}${typeof b.hostedTools === 'boolean' ? `, 托管工具: ${b.hostedTools}` : ''}${typeof b.webFetch === 'boolean' ? `, 联网抓取: ${b.webFetch}` : ''}`);
       return sendJson(res, 201, { key: keys.list().find(x => x.id === k.id), secret: k.key });
     }
     if (kid && action === 'reset' && req.method === 'POST') {
-      return sendJson(res, keys.resetUsage(kid) ? 200 : 404, { ok: true });
+      const ok = keys.resetUsage(kid);
+      if (ok) logKey('重置用量', keyTarget(keys.get?.(kid), kid), '已清零该 Key 的 tokens / 请求数用量');
+      return sendJson(res, ok ? 200 : 404, { ok });
     }
     if (kid && req.method === 'PATCH') {
       const b = body || await parseBody(req);
-      const k = keys.update(kid, b);
+      const k = keys.update(kid, aclAttrs(b));
       if (!k) return sendJson(res, 404, { error: { message: 'key not found', type: 'invalid_request_error' } });
+      logKey('修改', keyTarget(k), `更新字段: ${Object.keys(b).join(', ')}`);
       return sendJson(res, 200, { key: keys.list().find(x => x.id === kid) });
     }
     if (kid && req.method === 'DELETE') {
-      return sendJson(res, keys.remove(kid) ? 200 : 404, { ok: true });
+      const before = keys.get?.(kid) || keys.list?.().find(x => x.id === kid);
+      const ok = keys.remove(kid);
+      if (ok) logKey('删除', keyTarget(before), `Key ${kid} 已删除`);
+      return sendJson(res, ok ? 200 : 404, { ok });
     }
     return sendJson(res, 405, { error: { message: 'method not allowed', type: 'invalid_request_error' } });
   }
@@ -694,6 +986,7 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
     const st = pool.status();
     const setts = keys?.settings() || {};
     Object.assign(st, publicSettingsFn(setts));
+    st.upstream_proxy_effective = effectiveProxySummary();
     st.server = keys?.serverConfig();
     const cfStorm = verify.cfStormActive || ctx.cfStormActive;
     st.cf_storm = cfStorm ? cfStorm() : { active: false };
@@ -722,7 +1015,7 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
     const wantId = url.searchParams.get('id');
     const fresh = url.searchParams.get('fresh') === '1';
     const TTL = 5 * 60 * 1000;
-    let targets = pool.accounts().filter(a => a.enabled && (a.sessionKey || a.cookie));
+    let targets = pool.accounts().filter(a => a.sessionKey || a.cookie);
     if (wantId) {
       targets = targets.filter(a => a.id === wantId);
       if (!targets.length) {
@@ -772,7 +1065,7 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
 
   // 4. 添加单账号 (POST /v1/accounts)
   if (url.pathname === '/v1/accounts' && req.method === 'POST') {
-    const b = body || await parseBody(req);
+    const b = body || await parseImportBody(req);
     if (!b.sessionKey) {
       return sendJson(res, 400, { error: { message: 'sessionKey is required', type: 'invalid_request_error' } });
     }
@@ -816,7 +1109,7 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
         return sendJson(res, 403, { error: { message: '批量导入凭据只能在运行反代的机器上操作（需本机访问）', type: 'permission_error' } });
       }
       let b;
-      try { b = body || await parseBody(req); } catch { b = {}; }
+      try { b = body || await parseImportBody(req); } catch { b = {}; }
       let rawItems = [];
       const parseImportLinesFn = accounts.parseImportLines || ctx.parseImportLines || parseImportLines;
       if (Array.isArray(b.items)) {
@@ -876,16 +1169,22 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
             }
           }
           const label = item.label || name || (existing ? existing.label : `账号 ${results.imported + results.updated + 1}`);
-          const { account, created } = pool.add({
-            sessionKey: item.sessionKey,
-            label,
-            org,
-            source: 'batch_import',
-            enabled: true,
-          });
-          if (created) results.imported++;
-          else results.updated++;
-          results.accounts.push({ id: account.id, label: account.label, org: account.org, status: created ? 'created' : 'updated' });
+          try {
+            const { account, created } = pool.add({
+              sessionKey: item.sessionKey,
+              label,
+              org,
+              source: 'batch_import',
+              enabled: true,
+            });
+            if (created) results.imported++;
+            else results.updated++;
+            results.accounts.push({ id: account.id, label: account.label, org: account.org, status: created ? 'created' : 'updated' });
+          } catch (e) {
+            // 单条失败（如域名黑名单拦截）不影响整批导入
+            results.failed++;
+            results.errors.push({ sessionKey: item.sessionKey.slice(0, 16) + '...', error: e.message });
+          }
         }
       });
       await Promise.all(workers);
@@ -930,11 +1229,12 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
       }
     }
 
-    // 清空全部冷却
+    // 清空全部冷却 / 重置受限状态
     if (rest === 'clear-cooldowns' && req.method === 'POST') {
       const b = body || await parseBody(req).catch(() => ({}));
       const clearExhausted = !!b?.clearExhausted;
-      const cleared = pool.clearAllCooldowns(clearExhausted);
+      const force = !!b?.force;
+      const cleared = pool.clearAllCooldowns(clearExhausted, force);
       const clearChall = verify.clearChallengeEvents || ctx.clearChallengeEvents;
       if (clearChall) clearChall();
       const logOp = logs.logOperation || ctx.logOperation;
@@ -943,9 +1243,9 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
         logOp({
           category: '额度风控',
           action: '清空所有冷却',
-          target: clearExhausted ? '全量账号(含429耗尽池)' : '全量账号(冷却中)',
+          target: (clearExhausted || force) ? '全量账号(含受限/耗尽池)' : '全量账号(冷却中)',
           status: 'success',
-          detail: `已清空 ${cleared} 个账号的冷却与连续失败状态` + (clearExhausted ? '（含 429 配额耗尽池）' : ''),
+          detail: `已清空 ${cleared} 个账号的冷却与连续失败状态` + ((clearExhausted || force) ? '（含 429 耗尽与受限状态）' : ''),
           ip: reqIp,
         });
       }
@@ -957,40 +1257,122 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
       return sendJson(res, 410, { error: { type: 'permission_error', message: '明文凭据不再通过 HTTP 导出；请在主机上管理私有数据文件。' } });
     }
 
-    // 连通性测试
+    // 连通性 / 真实模型测活（默认真实向目标模型发起一次最小对话；传 ?mode=org 时仅检查组织接口）
     if (req.method === 'GET' && id.endsWith('/test')) {
       const acct = pool.get(id.slice(0, -'/test'.length));
       if (!acct) return sendJson(res, 404, { error: { message: 'account not found', type: 'invalid_request_error' } });
+      const sk = extractSessionKey(acct);
+      if (!sk && !acct.cookie) {
+        return sendJson(res, 400, { error: { message: '账号缺少 sessionKey 或 cookie，无法测试', type: 'invalid_request_error' } });
+      }
+      const mode = url.searchParams.get('mode') === 'org' ? 'org' : 'model';
+      const rawModel = String(url.searchParams.get('model') || process.env.TEST_MODEL || 'claude-sonnet-5-5').trim();
+      const mapModelFn = ctx.engine?.completionEngine?.mapModel || ctx.mapModel;
+      const testModel = /^claude-/i.test(rawModel)
+        ? rawModel
+        : (mapModelFn ? mapModelFn(rawModel) : (/haiku/i.test(rawModel) ? 'claude-haiku-5-5' : 'claude-sonnet-5-5'));
       const discoverOrgFn = accounts.discoverOrg || ctx.discoverOrg;
+      const probeQuotaFn = accounts.probeQuota || ctx.probeQuota || probeQuota;
+      const upBase = config.upstream?.web_base || ctx.UP?.web_base || DEFAULT_BASE;
       const logOp = logs.logOperation || ctx.logOperation;
       const reqIp = (auth.getReqIp || ctx.getReqIp)(req);
+      const t0 = Date.now();
       try {
-        const d = await discoverOrgFn(acct.sessionKey, acct.base, acct.ua);
+        let d = { org: acct.org || '', name: '', plan: '' };
+        if (discoverOrgFn) {
+          d = await discoverOrgFn(
+            sk,
+            acct.base || upBase,
+            acct.ua,
+            ...(acct.cookie ? [{ cookie: acct.cookie }] : []),
+          );
+          if (!acct.org && d?.org) pool.set(acct.id, { org: d.org });
+        }
+        const probeAccount = {
+          ...acct,
+          ...(sk ? { sessionKey: sk } : {}),
+          ...(d?.org ? { org: acct.org || d.org } : {}),
+        };
+        if (mode !== 'org' && !probeAccount.org) {
+          throw Object.assign(new Error('无法确定组织 org UUID，无法向模型发起测试请求'), { status: 400 });
+        }
+        let r = null;
+        if (mode !== 'org') {
+          r = await probeQuotaFn(probeAccount, { base: upBase, model: testModel, prompt: 'hi' });
+          if (r?.limit) {
+            pool.updateQuota(acct, { ...r.limit, rate_limits: r.rate_limits, probedAt: Date.now() }, { clearStaleExhausted: true });
+          }
+        }
+        const healPatch = {};
+        if (!acct.org && d?.org) healPatch.org = d.org;
+        if (acct.sessionInvalid) healPatch.sessionInvalid = false;
+        if (acct.stats?.lastError) healPatch.clearError = true;
+        if (Object.keys(healPatch).length) pool.set(acct.id, healPatch);
+        const latencyMs = Date.now() - t0;
+        const usedModel = mode === 'org' ? null : (r?.model || testModel);
         if (logOp) {
           logOp({
             category: '额度风控',
-            action: '连通性测试',
+            action: mode === 'org' ? '连通性测试' : '模型测活',
             target: acct.label || acct.id,
             status: 'success',
-            detail: `组织: ${d.name || d.org}, 计划: ${d.plan || 'free'}`,
+            detail: mode === 'org'
+              ? `组织: ${d?.name || d?.org || acct.org}, 计划: ${d?.plan || 'free'}, 耗时: ${latencyMs}ms`
+              : `模型: ${usedModel}, 耗时: ${latencyMs}ms, 组织: ${d?.name || d?.org || probeAccount.org}${r?.reply ? `, 回复: ${String(r.reply).slice(0, 60)}` : ''}`,
             ip: reqIp,
           });
         }
-        return sendJson(res, 200, { ok: true, org: d.org, name: d.name, plan: d.plan });
+        return sendJson(res, 200, {
+          ok: true,
+          mode,
+          org: d?.org || probeAccount.org,
+          name: d?.name || '',
+          plan: d?.plan || '',
+          model: usedModel,
+          reply: mode === 'org' ? '' : (r?.reply || ''),
+          latency_ms: latencyMs,
+          ...(r?.limit ? {
+            quota: {
+              '5h': r.limit?.windows?.['5h'] || null,
+              '7d': r.limit?.windows?.['7d'] || null,
+            },
+          } : {}),
+          account: pool.status().accounts.find(x => x.id === acct.id),
+        });
       } catch (e) {
+        const latencyMs = Date.now() - t0;
+        const status = e.status || (/429/.test(e.message) ? 429 : 502);
+        const rawErr = e.responseText || e.message || '';
+        const classifyFn = ctx.classify || classify;
+        const c = classifyFn(status, rawErr);
+        let info429 = null;
+        if (status === 429) {
+          info429 = describe429(Object.assign({}, e, c), false);
+        }
+        const isRegion = status === 403 && /"error_code"\s*:\s*"region_unavailable"|isn't available in your region/i.test(rawErr);
+        const tag = info429 ? `429:${info429.label}`
+          : c.kind === 'session_invalid' ? '会话失效(account_session_invalid)'
+          : isRegion ? 'IP地区受限(region_unavailable)'
+          : c.kind === 'challenge' ? '触发Cloudflare验证'
+          : `HTTP ${status}`;
         if (logOp) {
           logOp({
             category: '额度风控',
-            action: '连通性测试',
+            action: mode === 'org' ? '连通性测试' : '模型测活',
             target: acct.label || acct.id,
             status: 'failed',
-            detail: e.message,
+            detail: `[${tag}]${mode === 'org' ? '' : ` 模型=${testModel}`} (${latencyMs}ms) ${e.message}`,
             ip: reqIp,
           });
         }
-        return sendJson(res, e.status || 502, {
+        return sendJson(res, status, {
           ok: false,
-          error: { message: `登录态校验失败: ${e.message}`, type: 'proxy_error' },
+          mode,
+          model: mode === 'org' ? null : testModel,
+          latency_ms: latencyMs,
+          error: info429
+            ? { message: `模型测活失败（${info429.label}）: ${e.message}`, type: 'rate_limit_error', hint: info429.hint, rate_limit_reason: info429.category, kind: c.kind }
+            : { message: `模型测活失败（${tag}）: ${e.message}`, type: 'proxy_error', kind: c.kind },
         });
       }
     }
@@ -999,16 +1381,50 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
     if (req.method === 'POST' && id.endsWith('/quota')) {
       const acct = pool.get(id.slice(0, -'/quota'.length));
       if (!acct) return sendJson(res, 404, { error: { message: 'account not found', type: 'invalid_request_error' } });
+      const b = body || await parseBody(req).catch(() => ({}));
+      const force = Boolean(b?.force || url.searchParams.get('force') === '1');
       const probeQuotaFn = accounts.probeQuota || ctx.probeQuota;
+      const discoverOrgFn = accounts.discoverOrg || ctx.discoverOrg;
       const upBase = config.upstream?.web_base || ctx.UP?.web_base || 'https://claude.ai';
       const logOp = logs.logOperation || ctx.logOperation;
       const reqIp = (auth.getReqIp || ctx.getReqIp)(req);
 
+      // 非强制查询且全池处于上游退避/探测保护期时，直接返回上次缓存读数；强制查询及任意单账号状态均可主动探测
+      const limiter = upstreamBackoffFor(pool);
+      const snapshot = pool.status();
+      const row = snapshot.accounts.find(a => a.id === acct.id);
+      if (!force && snapshot.upstream_backoff?.state && snapshot.upstream_backoff.state !== 'open') {
+        const q = acct.quota;
+        return sendJson(res, 200, {
+          ok: Boolean(q?.windows?.['5h'] || q?.windows?.['7d']), cached: true, as_of: q?.updatedAt ?? null,
+          quota: q?.windows || {}, rate_limits: q?.rate_limits ?? null, upstream_backoff: snapshot.upstream_backoff,
+          account: row,
+        });
+      }
+      const sk = extractSessionKey(acct);
+      if (!sk && !acct.cookie) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: { message: '账号缺少 sessionKey 或 cookie，无法查额度', type: 'invalid_request_error' },
+        });
+      }
+      const probeAccount = { ...acct, ...(sk ? { sessionKey: sk } : {}) };
       try {
-        const r = await probeQuotaFn(acct, { base: upBase });
+        if (!probeAccount.org && discoverOrgFn) {
+          const d = await discoverOrgFn(
+            probeAccount.sessionKey || '',
+            probeAccount.base || upBase,
+            probeAccount.ua,
+            ...(probeAccount.cookie ? [{ cookie: probeAccount.cookie }] : []),
+          );
+          if (d?.org) {
+            probeAccount.org = d.org;
+            pool.set(acct.id, { org: d.org });
+          }
+        }
+        const r = await probeQuotaFn(probeAccount, { base: upBase });
         if (r.limit) {
-          pool.updateQuota(acct, { ...r.limit, rate_limits: r.rate_limits, probedAt: Date.now() });
-          pool.set(acct.id, { cooldownUntil: 0, clearError: true });
+          pool.updateQuota(acct, { ...r.limit, rate_limits: r.rate_limits, probedAt: Date.now() }, { clearStaleExhausted: true });
         }
         const st = pool.status().accounts.find(x => x.id === acct.id);
         const u5 = Math.round((r.limit?.windows?.['5h']?.utilization ?? 0) * 100);
@@ -1019,12 +1435,14 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
             action: '主动查额度',
             target: acct.label || acct.id,
             status: 'success',
-            detail: `会话5h用量: ${u5}%, 7天周额度用量: ${u7}% (剩余: ${Math.round((r.limit?.remaining ?? 1) * 100)}%)`,
+            detail: `探测模型 ${r.model || 'claude-sonnet-5-5'} · 会话5h用量: ${u5}%, 7天周额度用量: ${u7}% (剩余: ${Math.round((r.limit?.remaining ?? 1) * 100)}%)`,
             ip: reqIp,
           });
         }
         return sendJson(res, 200, {
-          ok: !!r.limit,
+          ok: !!r.limit, cached: false,
+          // 探测使用的模型组：5h 窗口按模型组分别计量，必须让界面/调用方知道读的是哪一组
+          probe_model: r.model || null,
           quota: {
             '5h': r.limit?.windows?.['5h'] || null,
             '7d': r.limit?.windows?.['7d'] || null,
@@ -1041,36 +1459,50 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
       } catch (e) {
         const status = e.status || (/429/.test(e.message) ? 429 : 502);
         const classifyFn = ctx.classify || classify;
-        const c = classifyFn(status, e.message);
-        if (c.kind === 'rate_limit' && c.resetsAt) {
-          pool.fail(acct, 'rate_limit', e.message, { resetsAt: c.resetsAt, reason: c.reason });
-          pool.updateQuota(acct, {
-            windows: {
-              '5h': { status: 'exceeded_limit', resets_at: Math.floor(c.resetsAt / 1000), utilization: 1 },
-            },
-            remaining: 0,
-            resetsAt: Math.floor(c.resetsAt / 1000),
-            representativeClaim: c.reason || 'five_hour',
-            resolved: { limit: { percent: 1, resets_at: new Date(c.resetsAt).toISOString() } },
-            probedAt: Date.now(),
+        const c = classifyFn(status, e.responseText || e.message);
+        let info429 = null;
+        if (c.kind === 'session_invalid') {
+          pool.fail(acct, c.kind, e.message, { probe: true, sessionKey: probeAccount.sessionKey });
+        } else if (status === 429) {
+          // A rejection describes a limit, not a new utilization measurement.
+          const limited = Object.assign(new Error(e.message), c, {
+            kind: c.kind === 'concurrency' ? 'concurrency' : 'rate_limit', upstreamRetryAt: e.upstreamRetryAt,
           });
-        } else if (c.kind === 'rate_limit' || c.kind === 'auth') {
-          pool.fail(acct, c.kind, e.message);
+          if (force && (!row?.enabled || row?.exhausted || snapshot.upstream_backoff?.state !== 'open')) {
+            const now = Date.now();
+            const resetsAt = limited.resetsAt > now && limited.resetsAt <= 8.64e15 ? limited.resetsAt : undefined;
+            limited.resetsAt = resetsAt;
+            const cooldown = pool.fail(acct, limited.kind, e.message, {
+              resetsAt, reason: limited.reason, retryAfterUntil: e.upstreamRetryAt, probe: true,
+            });
+            limited.retryAt = e.upstreamRetryAt || (now + (cooldown || 5000));
+          } else {
+            recordUpstreamRateLimit(pool, limiter, acct, limited, { probe: true });
+          }
+          info429 = describe429(limited, false);
+          const ra = retryAfterSeconds(limited.retryAt);
+          if (ra) res.setHeader('Retry-After', String(ra));
+        } else if (c.kind === 'auth') {
+          pool.fail(acct, c.kind, e.message, { probe: true });
         }
-        const st = pool.status().accounts.find(x => x.id === acct.id);
+        const snap = pool.status();
+        const st = snap.accounts.find(x => x.id === acct.id);
         if (logOp) {
           logOp({
             category: '额度风控',
             action: '主动查额度',
             target: acct.label || acct.id,
             status: 'failed',
-            detail: e.message,
+            detail: info429 ? `[429:${info429.label}] ${e.message}` : e.message,
             ip: reqIp,
           });
         }
         return sendJson(res, status, {
           ok: false,
-          error: { message: `额度探测失败: ${e.message}`, type: 'proxy_error' },
+          error: info429
+            ? { message: `额度探测失败（${info429.label}）: ${e.message}`, type: 'rate_limit_error', hint: info429.hint, rate_limit_reason: info429.category }
+            : { message: `额度探测失败: ${e.message}`, type: 'proxy_error' },
+          upstream_backoff: snap.upstream_backoff,
           account: st,
         });
       }
@@ -1087,8 +1519,10 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
       const acctId = id.slice(0, -'/cfverify'.length);
       const acct = pool.get(acctId);
       if (!acct) return sendJson(res, 404, { error: { message: 'account not found', type: 'invalid_request_error' } });
+      const sk = extractSessionKey(acct);
+      if (!sk) return sendJson(res, 400, { error: { message: '该账号缺少 sessionKey（需含 sk-ant-... 以拉起浏览器验证）', type: 'invalid_request_error' } });
       const cfVerify = verify.cfVerify || ctx.CFVERIFY;
-      const r = cfVerify.start(acctId, acct.sessionKey);
+      const r = cfVerify.start(acctId, sk);
       if (!r.ok) return sendJson(res, 409, { error: { message: r.error, type: 'invalid_request_error' } });
       console.log(`[cfverify] 账号 ${acctId} 发起手动过CF (flow=${r.flowId}${r.reused ? ' 复用进行中的流程' : ''})`);
       return sendJson(res, 200, { ok: true, flowId: r.flowId, reused: !!r.reused });
@@ -1108,14 +1542,16 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
       if (acctId) {
         const a = pool.get(acctId);
         if (!a) return sendJson(res, 404, { error: { message: 'account not found', type: 'invalid_request_error' } });
-        sk = a.sessionKey;
+        sk = extractSessionKey(a);
         org = a.org || '';
         cookie = a.cookie || '';
         ua = a.ua || '';
       } else {
         const b = body || await parseBody(req);
-        sk = b.sessionKey;
+        sk = extractSessionKey(b);
         org = b.org || '';
+        cookie = b.cookie || '';
+        ua = b.ua || '';
       }
       if (!sk) return sendJson(res, 400, { error: { message: 'sessionKey is required', type: 'invalid_request_error' } });
       const openClaudeWebBrowserFn = verify.openClaudeWebBrowser || ctx.openClaudeWebBrowser;
@@ -1221,7 +1657,8 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
     const skipped = [];
     for (const aid of ids) {
       const acct = pool.get(aid);
-      if (acct && acct.sessionKey) items.push({ id: aid, sessionKey: acct.sessionKey });
+      const sk = extractSessionKey(acct);
+      if (acct && sk) items.push({ id: aid, sessionKey: sk });
       else skipped.push(aid);
     }
     const cfVerify = verify.cfVerify || ctx.CFVERIFY;
@@ -1250,6 +1687,11 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
       const st = pool.status();
       const setts = keys?.settings() || {};
       return sendJson(res, 200, {
+        eligible_now: st.eligible_now,
+        valid_pool: st.valid_pool,
+        local_eligible_now: st.local_eligible_now,
+        upstream_backoff: st.upstream_backoff,
+        waiting_for_upstream: st.waiting_for_upstream,
         strategy: st.strategy,
         per_account_concurrency: st.per_account_concurrency,
         min_quota_remaining: st.min_quota_remaining,
@@ -1260,7 +1702,9 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
         prune_max_tool_chars: st.prune_max_tool_chars,
         prune_keep_recent_tools: st.prune_keep_recent_tools,
         default_effort: st.default_effort,
+        domain_blacklist: st.domain_blacklist || [],
         ...publicSettingsFn(setts),
+        upstream_proxy_effective: effectiveProxySummary(),
         server: keys?.serverConfig(),
       });
     }
@@ -1269,27 +1713,37 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
       const logOp = logs.logOperation || ctx.logOperation;
       const reqIp = (auth.getReqIp || ctx.getReqIp)(req);
       try {
-        const cfg = pool.configure(b);
         const patch = {};
         if (typeof b.pricePerMillionTokens === 'number' && Number.isFinite(b.pricePerMillionTokens) && b.pricePerMillionTokens >= 0) {
           patch.pricePerMillionTokens = b.pricePerMillionTokens;
         }
+        const proxyRaw = b.upstreamProxy ?? b.upstream_proxy;
+        if (proxyRaw !== undefined) {
+          patch.upstreamProxy = normalizeProxyConfig(proxyRaw, { strict: true });
+        }
+        const cfg = pool.configure(b);
         if (Object.keys(patch).length && keys?.updateSettings) {
           keys.updateSettings(patch);
         }
+        if (patch.upstreamProxy !== undefined) {
+          await applySharedProxyConfig(patch.upstreamProxy);
+        }
+        const proxySummary = effectiveProxySummary();
         if (logOp) {
           logOp({
             category: '系统配置',
             action: '修改系统设置',
             target: 'pool/settings',
             status: 'success',
-            detail: `调度策略: ${b.strategy || '-'}, 并发: ${b.perAccountConcurrency || '-'}, 额度阈值: ${b.minQuotaRemaining != null ? Math.round(b.minQuotaRemaining * 100) + '%' : '-'}`,
+            detail: `调度策略: ${b.strategy || '-'}, 并发: ${b.perAccountConcurrency || '-'}, 额度阈值: ${b.minQuotaRemaining != null ? Math.round(b.minQuotaRemaining * 100) + '%' : '-'}`
+              + (patch.upstreamProxy ? `, 出站代理: ${proxySummary.label}` : ''),
             ip: reqIp,
           });
         }
         return sendJson(res, 200, {
           ...cfg,
           ...publicSettingsFn(keys?.settings()),
+          upstream_proxy_effective: proxySummary,
         });
       } catch (e) {
         if (logOp) {
@@ -1345,7 +1799,10 @@ export async function handleInference(req, res, url, body = null, ctx = null, co
     }
 
     const runCompletionFn = completionEngine.runCompletion ? (...a) => completionEngine.runCompletion(...a) : srv.runCompletion;
-    const run = await runCompletionFn(b, model, g.signal, req, ctx);
+    const { hosted, audit } = hostedSetup(srv, req);
+    await attachHostedTools(hosted, b);
+    const initialRun = await runCompletionFn(b, model, g.signal, req, ctx);
+    const run = wrapHostedRun(initialRun, { hosted, body: b, model, g, req, ctx, runCompletionFn, audit });
     const newChatIdFn = chatProtocol.newChatId || srv.newChatId;
     const chatId = newChatIdFn ? newChatIdFn() : `chatcmpl-${randomUUID()}`;
 
@@ -1369,7 +1826,8 @@ export async function handleInference(req, res, url, body = null, ctx = null, co
     } catch (streamErr) {
       run.release(false, streamErr.message);
       if (b.stream && !res.writableEnded && !res.destroyed) {
-        try { res.write(`data: ${JSON.stringify({ error: { message: streamErr.message, type: 'proxy_error' } })}\n\n`); } catch {}
+        const type = streamErr.status === 429 ? 'rate_limit_error' : 'proxy_error';
+        try { res.write(`data: ${JSON.stringify({ error: { message: streamErr.message, type } })}\n\n`); } catch {}
         try { res.end(); } catch {}
       }
       throw streamErr;
@@ -1403,7 +1861,10 @@ export async function handleInference(req, res, url, body = null, ctx = null, co
     const stream = rb.stream === true;
 
     const runCompletionFn = completionEngine.runCompletion ? (...a) => completionEngine.runCompletion(...a) : srv.runCompletion;
-    const run = await runCompletionFn(chat, model, g.signal, req, ctx);
+    const { hosted, audit } = hostedSetup(srv, req);
+    await attachHostedTools(hosted, chat);
+    const initialRun = await runCompletionFn(chat, model, g.signal, req, ctx);
+    const run = wrapHostedRun(initialRun, { hosted, body: chat, model, g, req, ctx, runCompletionFn, audit });
     let stopHeartbeat;
     try {
       if (stream) {
@@ -1429,16 +1890,25 @@ export async function handleInference(req, res, url, body = null, ctx = null, co
   }
 
   // GET /v1/responses/:id
-  if (req.method === 'GET' && url.pathname.startsWith('/v1/responses/')) {
+  if (isResponsesItemRequest(req, url.pathname)) {
     const id = url.pathname.slice('/v1/responses/'.length);
-    const respStore = responseAdapter.RESP_STORE || srv.RESP_STORE;
-    const hit = respStore?.get(id);
+    // 带过期（TTL）与归属校验的读取；不存在 / 已过期 / 非本人创建一律 404
+    const getResponseFn = responseAdapter.getResponse || getResponse;
+    const hit = getResponseFn(id);
     if (!hit || hit.owner !== req.keyScope) {
       return sendJson(res, 404, {
-        error: { message: `response ${id} not found (本反代仅内存保留最近 50 条)`, type: 'invalid_request_error' },
+        error: { message: `response ${id} not found (不存在、已过期或不属于当前 Key)`, type: 'invalid_request_error' },
       });
     }
     return sendJson(res, 200, hit.response);
+  }
+
+  function appendAnthropicSystem(system, extraText) {
+    if (!extraText) return system;
+    if (system == null || system === '') return extraText;
+    if (typeof system === 'string') return `${system}\n\n${extraText}`;
+    if (Array.isArray(system)) return [...system, { type: 'text', text: extraText }];
+    return system;
   }
 
   // POST /v1/messages & POST /v1/messages/count_tokens (Anthropic Messages API)
@@ -1450,15 +1920,41 @@ export async function handleInference(req, res, url, body = null, ctx = null, co
       return sendJson(res, 400, { error: { type: 'invalid_request_error', message: 'messages[].content must be a string or an array of blocks' } });
     }
     const messageToChatFn = completionEngine.messageToChat || srv.messageToChat;
+    const outFmt = b.output_config?.format || b.output_format;
+    const toolChoice = b.tool_choice;
+    const tcType = typeof toolChoice === 'string' ? toolChoice : toolChoice?.type;
+    const thinkingDisabled = b.thinking?.type === 'disabled';
+    let system = b.system;
+    let tools = b.tools;
+    if (outFmt && outFmt.type === 'json_schema') {
+      system = appendAnthropicSystem(
+        system,
+        'Respond with a single valid JSON value only — no markdown fences, no prose. ' +
+        `It must match this JSON Schema${outFmt.name ? ` (${outFmt.name})` : ''}:\n` +
+        JSON.stringify(outFmt.schema || {}),
+      );
+    } else if (outFmt && outFmt.type === 'json_object') {
+      system = appendAnthropicSystem(
+        system,
+        'Respond with a single valid JSON value only — no markdown fences, no prose.',
+      );
+    }
+    if (tcType === 'none') {
+      tools = undefined;
+    } else if (tcType === 'tool' && typeof toolChoice?.name === 'string' && toolChoice.name.trim()) {
+      system = appendAnthropicSystem(system, `You MUST call the tool "${toolChoice.name.trim()}" to respond.`);
+    } else if (tcType === 'any') {
+      system = appendAnthropicSystem(system, 'You MUST call at least one of the declared tools to respond.');
+    }
     const oai = {
       model: b.model,
       stream: !!b.stream,
       thinking: b.thinking,
       effort: b.output_config?.effort,
       reasoning_effort: b.reasoning_effort,
-      system: b.system,
+      system,
       messages: b.messages.flatMap(messageToChatFn),
-      tools: b.tools,
+      tools,
     };
     const mapModelFn = completionEngine.mapModel || srv.mapModel;
     const model = mapModelFn(oai.model);
@@ -1468,15 +1964,25 @@ export async function handleInference(req, res, url, body = null, ctx = null, co
     }
 
     if (url.pathname === '/v1/messages/count_tokens') {
-      const prepareContextFn = completionEngine.prepareContext || srv.prepareContext;
-      const buildUpstreamBodyFn = completionEngine.buildUpstreamBody || srv.buildUpstreamBody;
+      const prepareContextFn = completionEngine.prepareContext ? completionEngine.prepareContext.bind(completionEngine) : srv.prepareContext;
+      const buildUpstreamBodyFn = completionEngine.buildUpstreamBody ? completionEngine.buildUpstreamBody.bind(completionEngine) : srv.buildUpstreamBody;
       const estimateInputTokensFn = promptRenderer.estimateInputTokens || srv.estimateInputTokens;
       const prepared = buildUpstreamBodyFn(prepareContextFn(oai), model);
       return sendJson(res, 200, { input_tokens: estimateInputTokensFn(prepared) }, { 'x-token-count-source': 'local-estimate' });
     }
 
     const runCompletionFn = completionEngine.runCompletion ? (...a) => completionEngine.runCompletion(...a) : srv.runCompletion;
-    const run = await runCompletionFn(oai, model, g.signal, req, ctx);
+    // 托管工具接入：hosted.declarations() 产出 {name, description, parameters}，
+    // completion-engine.mapTools 的 normalizeTool 同时认 parameters / input_schema，无需在此改形
+    const skipHostedTools =
+      tcType === 'none' ||
+      tcType === 'tool' ||
+      (Array.isArray(b.tools) && b.tools.length === 0) ||
+      (outFmt && (outFmt.type === 'json_schema' || outFmt.type === 'json_object'));
+    const { hosted, audit } = hostedSetup(srv, req);
+    if (!skipHostedTools) await attachHostedTools(hosted, oai);
+    const initialRun = await runCompletionFn(oai, model, g.signal, req, ctx);
+    const run = wrapHostedRun(initialRun, { hosted: skipHostedTools ? null : hosted, body: oai, model, g, req, ctx, runCompletionFn, audit });
 
     try {
       if (oai.stream) {
@@ -1488,225 +1994,130 @@ export async function handleInference(req, res, url, body = null, ctx = null, co
         });
         res.flushHeaders?.();
 
-        const send = o => {
+        const send = async o => {
           res?._markSseActivity?.();
-          return res.write(`event: ${o.type}\ndata: ${JSON.stringify(o)}\n\n`);
+          if (!await safeWrite(res, `event: ${o.type}\ndata: ${JSON.stringify(o)}\n\n`)) {
+            throw Object.assign(new Error('client disconnected'), { kind: 'client_gone', status: 499, name: 'AbortError' });
+          }
         };
         const heartbeatFn = chatProtocol.heartbeat || srv.heartbeat;
         const stopHeartbeat = heartbeatFn ? heartbeatFn(res, 'anthropic') : () => {};
         const summaryBlocks = new Set();
+        const declaredToolNames = (run.upBody?.tools || []).map(t => t?.name).filter(Boolean);
         let hasNativeTool = false;
-        let textBlockIndex = -1;
-        let textBlockStarted = false;
-        let textBlockClosed = false;
-        let accumulatedText = '';
-        let sentTextLength = 0;
-        let pseudoToolMode = false;
-        let fallbackToolsEmitted = false;
         let nextBlockIndex = 0;
-        const SAFE_WINDOW = 25;
+        let text = null;
+        let terminalDelta;
+        let stopped = false;
+        const safeWindow = 25;
 
-        const flushAnthropicFallback = () => {
-          if (hasNativeTool || fallbackToolsEmitted) return;
-          if (pseudoToolMode || findToolCallTrigger(accumulatedText) !== -1) {
-            const extracted = extractPseudoToolCalls(accumulatedText);
-            if (extracted.toolCalls.length > 0) {
-              console.log(`[tool_fallback] (Messages SSE) 拦截到模型输出伪工具/XML指令，已自动转换为 ${extracted.toolCalls.length} 个原生 tool_use 块`);
-              if (extracted.cleanText.length > sentTextLength) {
-                const chunk = extracted.cleanText.slice(sentTextLength);
-                if (!textBlockStarted && textBlockIndex !== -1) {
-                  send({ type: 'content_block_start', index: textBlockIndex, content_block: { type: 'text', text: '' } });
-                  textBlockStarted = true;
-                }
-                if (textBlockStarted) {
-                  send({ type: 'content_block_delta', index: textBlockIndex, delta: { type: 'text_delta', text: chunk } });
-                }
-                sentTextLength = extracted.cleanText.length;
-              }
-              if (textBlockStarted && !textBlockClosed) {
-                send({ type: 'content_block_stop', index: textBlockIndex });
-                textBlockClosed = true;
-              }
-              for (const tc of extracted.toolCalls) {
-                const bIdx = nextBlockIndex++;
-                send({
-                  type: 'content_block_start',
-                  index: bIdx,
-                  content_block: {
-                    type: 'tool_use',
-                    id: tc.id,
-                    name: tc.function.name,
-                    input: {},
-                  }
-                });
-                send({
-                  type: 'content_block_delta',
-                  index: bIdx,
-                  delta: {
-                    type: 'input_json_delta',
-                    partial_json: tc.function.arguments,
-                  }
-                });
-                send({ type: 'content_block_stop', index: bIdx });
-              }
-              fallbackToolsEmitted = true;
-              return;
-            }
+        const writeText = async (value, limit = value.length) => {
+          if (limit <= text.sent) return;
+          await send({ type: 'content_block_delta', index: text.index,
+            delta: { type: 'text_delta', text: value.slice(text.sent, limit) } });
+          text.sent = limit;
+        };
+        const flushText = async (allowFallback = false) => {
+          if (!text) return false;
+          const extracted = allowFallback && text.closed && text.trigger !== -1 && !hasNativeTool
+            ? extractPseudoToolCalls(text.value, declaredToolNames) : null;
+          await writeText(extracted?.toolCalls.length ? extracted.cleanText : text.value);
+          if (text.closed) await send({ type: 'content_block_stop', index: text.index });
+          text = null;
+          for (const tc of extracted?.toolCalls || []) {
+            const index = nextBlockIndex++;
+            await send({ type: 'content_block_start', index,
+              content_block: { type: 'tool_use', id: tc.id, name: tc.function.name, input: {} } });
+            await send({ type: 'content_block_delta', index,
+              delta: { type: 'input_json_delta', partial_json: tc.function.arguments } });
+            await send({ type: 'content_block_stop', index });
           }
-          if (accumulatedText.length > sentTextLength) {
-            const chunk = accumulatedText.slice(sentTextLength);
-            if (!textBlockStarted && textBlockIndex !== -1) {
-              send({ type: 'content_block_start', index: textBlockIndex, content_block: { type: 'text', text: '' } });
-              textBlockStarted = true;
-            }
-            if (textBlockStarted) {
-              send({ type: 'content_block_delta', index: textBlockIndex, delta: { type: 'text_delta', text: chunk } });
-            }
-            sentTextLength = accumulatedText.length;
-          }
-          if (textBlockStarted && !textBlockClosed) {
-            send({ type: 'content_block_stop', index: textBlockIndex });
-            textBlockClosed = true;
+          return !!extracted?.toolCalls.length;
+        };
+        const appendText = async value => {
+          if (text.trigger === -1) {
+            const from = Math.max(0, text.value.length - safeWindow);
+            text.value += value;
+            const trigger = findToolCallTrigger(text.value.slice(from));
+            if (trigger !== -1) text.trigger = from + trigger;
+            await writeText(text.value, text.trigger === -1 ? text.value.length - safeWindow : text.trigger);
+          } else {
+            text.value += value;
           }
         };
 
         try {
-          for await (let ev of run.events()) {
-            if (ev.type === 'ping') {
-              send({ type: 'ping' });
-              continue;
-            }
-            if (ev.type === 'message_start') {
-              send(ev);
-              continue;
-            }
+          for await (const ev of run.events()) {
+            if (stopped || ev.type === 'message_limit') continue;
             if (ev.type === 'content_block_start') {
-              nextBlockIndex = Math.max(nextBlockIndex, ((ev.index ?? 0) + 1));
+              // A new block must not overtake buffered text or its stop event.
+              await flushText();
+              nextBlockIndex = Math.max(nextBlockIndex, ev.index + 1);
               const cb = ev.content_block || {};
-              if (cb.type === 'tool_use') {
-                hasNativeTool = true;
-                send(ev);
+              if (cb.type === 'tool_use') hasNativeTool = true;
+              if (cb.type === 'text' && !hasNativeTool && declaredToolNames.length) {
+                text = { index: ev.index, value: '', sent: 0, trigger: -1, closed: false };
+                await send({ ...ev, content_block: { ...cb, text: '' } });
+                await appendText(cb.text || '');
                 continue;
               }
-              if (cb.type === 'text') {
-                textBlockIndex = ev.index;
-                continue;
-              }
-              send(ev);
-              continue;
             }
             if (ev.type === 'content_block_delta') {
               const d = ev.delta || {};
               if (d.type === 'thinking_summary_delta' || d.type === 'thinking_delta') {
                 const s = d.type === 'thinking_delta' ? (d.thinking || '') : (d.summary?.summary || '');
                 if (s) {
-                  send({
-                    type: 'content_block_delta', index: ev.index,
-                    delta: { type: 'thinking_delta', thinking: (summaryBlocks.has(ev.index) ? '\n' : '') + s }
-                  });
+                  await send({ type: 'content_block_delta', index: ev.index,
+                    delta: { type: 'thinking_delta', thinking: (summaryBlocks.has(ev.index) ? '\n' : '') + s } });
                   summaryBlocks.add(ev.index);
                 }
                 continue;
               }
-              if (d.type === 'input_json_delta') {
-                hasNativeTool = true;
-                send(ev);
+              if (d.type === 'text_delta' && text?.index === ev.index) {
+                await appendText(d.text || '');
                 continue;
               }
-              if (d.type === 'text_delta') {
-                if (hasNativeTool) {
-                  send(ev);
-                  continue;
-                }
-                accumulatedText += (d.text || '');
-                if (!pseudoToolMode) {
-                  const toolIdx = findToolCallTrigger(accumulatedText);
-                  if (toolIdx !== -1) {
-                    pseudoToolMode = true;
-                    if (toolIdx > sentTextLength) {
-                      const chunk = accumulatedText.slice(sentTextLength, toolIdx);
-                      if (!textBlockStarted && textBlockIndex !== -1) {
-                        send({ type: 'content_block_start', index: textBlockIndex, content_block: { type: 'text', text: '' } });
-                        textBlockStarted = true;
-                      }
-                      if (textBlockStarted) {
-                        send({ type: 'content_block_delta', index: textBlockIndex, delta: { type: 'text_delta', text: chunk } });
-                      }
-                      sentTextLength = toolIdx;
-                    }
-                  } else {
-                    const safeLen = Math.max(0, accumulatedText.length - SAFE_WINDOW);
-                    if (safeLen > sentTextLength) {
-                      const chunk = accumulatedText.slice(sentTextLength, safeLen);
-                      if (!textBlockStarted && textBlockIndex !== -1) {
-                        send({ type: 'content_block_start', index: textBlockIndex, content_block: { type: 'text', text: '' } });
-                        textBlockStarted = true;
-                      }
-                      if (textBlockStarted) {
-                        send({ type: 'content_block_delta', index: textBlockIndex, delta: { type: 'text_delta', text: chunk } });
-                      }
-                      sentTextLength = safeLen;
-                    }
-                  }
-                }
-                continue;
-              }
-              send(ev);
+            }
+            if (ev.type === 'content_block_stop' && text?.index === ev.index) {
+              text.closed = true;
+              if (text.trigger === -1) await flushText();
               continue;
             }
-            if (ev.type === 'content_block_stop') {
-              if (ev.index === textBlockIndex && !hasNativeTool) {
-                continue;
-              }
-              send(ev);
-              continue;
-            }
-            if (ev.type === 'message_delta') {
-              flushAnthropicFallback();
-              if (fallbackToolsEmitted) {
-                ev = { ...ev, delta: { ...ev.delta, stop_reason: 'tool_use' } };
-              }
-              send(ev);
+            if (ev.type === 'message_delta' && ev.delta?.stop_reason) {
+              terminalDelta = ev;
               continue;
             }
             if (ev.type === 'message_stop') {
-              flushAnthropicFallback();
-              send(ev);
-              continue;
-            }
-            send(ev);
-          }
-          flushAnthropicFallback();
-        } catch (e) {
-          run.release(false, e.message);
-          // 容错与优雅降级保护：
-          // 若属于传输中断/超时等网络层异常 (isTransportOrStall)，且已向下游客户端发送了部分正文或工具，
-          // 进行优雅封口 (content_block_stop -> message_delta -> message_stop)，避免客户端 turn 崩溃报错 (如 PT_AT_ERROR)；
-          // 若为 UPSTREAM_MESSAGE_CONFLICT 等协议冲突，保持原样抛出以供上层诊断或重试
-          const isTransportOrStall = e.code !== 'UPSTREAM_MESSAGE_CONFLICT' && (
-            e.code === 'UPSTREAM_TRANSPORT_INTERRUPTED' ||
-            e.code === 'UPSTREAM_STALLED' ||
-            /stopped making progress|stalled|transport interrupted|fetch failed|timeout|socket|econnreset|other side closed|premature close/i.test(e.message || '')
-          );
-          if (isTransportOrStall && (sentTextLength > 0 || hasNativeTool || fallbackToolsEmitted || accumulatedText.length > 0)) {
-            console.warn(`[gateway] 流式中断 (${e.message})，但已有部分输出 (sent=${sentTextLength}, tools=${hasNativeTool || fallbackToolsEmitted})，执行优雅封口`);
-            try {
-              flushAnthropicFallback();
-              if (textBlockStarted && !textBlockClosed) {
-                send({ type: 'content_block_stop', index: textBlockIndex });
-                textBlockClosed = true;
+              const fallback = await flushText(true);
+              if (fallback) {
+                terminalDelta = { ...terminalDelta, type: 'message_delta',
+                  delta: { ...terminalDelta?.delta, stop_reason: 'tool_use' } };
               }
-              send({ type: 'message_delta', delta: { stop_reason: (hasNativeTool || fallbackToolsEmitted) ? 'tool_use' : 'end_turn', stop_sequence: null } });
-              send({ type: 'message_stop' });
-            } catch (err) {
-              console.error(`[gateway] 优雅封口异常:`, err);
+              if (terminalDelta) await send(terminalDelta);
+              stopped = true;
             }
-          } else {
-            if (!res.destroyed) send({ type: 'error', error: { type: 'api_error', message: e.message } });
+            await send(ev);
+          }
+          if (!stopped) throw Object.assign(new Error('upstream stream interrupted; response may be incomplete'), { status: 502 });
+        } catch (e) {
+          const errorStatusFn = completionEngine.completionErrorStatus || srv.completionErrorStatus || defaultErrorStatus;
+          const errStatus = e.status ?? (ctx?.status >= 400 ? ctx.status : errorStatusFn(e));
+          if (ctx) {
+            ctx.status = errStatus;
+            if (!ctx.error) ctx.error = e.message;
+          }
+          run.release(false, e.message);
+          if (e.kind !== 'client_gone' && !res.destroyed && !res.writableEnded) {
+            try {
+              const type = errStatus === 429 ? 'rate_limit_error' : 'api_error';
+              await send({ type: 'error', error: { type, message: e.message } });
+            } catch (err) {
+              if (err.kind !== 'client_gone') console.warn('[gateway] Could not send Messages error:', err.message);
+            }
           }
         } finally {
           stopHeartbeat();
-          res.end();
+          if (!res.destroyed && !res.writableEnded) res.end();
         }
         return;
       }
@@ -1714,7 +2125,7 @@ export async function handleInference(req, res, url, body = null, ctx = null, co
       const collectFn = chatProtocol.collect || srv.collect;
       const result = await collectFn(run.events(), run.ctx);
       const content = [];
-      if (result.reasoning) {
+      if (result.reasoning && !thinkingDisabled) {
         content.push({ type: 'thinking', thinking: result.reasoning, signature: '' });
       }
       if (result.text) content.push({ type: 'text', text: result.text });
@@ -1766,6 +2177,18 @@ export async function dispatchRequest(req, res, context = {}) {
     return sendJson(res, 400, { error: { message: 'Invalid URL' } });
   }
 
+  if (req.headers?.host != null) {
+    const allowedHosts = process.env.ALLOWED_HOSTS
+      ? process.env.ALLOWED_HOSTS.split(',').map(s => s.trim()).filter(Boolean)
+      : undefined;
+    const hostOk = (auth.validateHost || validateHost)(req, allowedHosts?.length ? allowedHosts : undefined);
+    if (!hostOk) {
+      return sendJson(res, allowedHosts?.length ? 403 : 400, {
+        error: { type: allowedHosts?.length ? 'permission_error' : 'invalid_request_error', message: 'Invalid Host header' },
+      });
+    }
+  }
+
   const origin = req.headers.origin;
   if ((origin && !['http://' + req.headers.host, 'https://' + req.headers.host].includes(origin)) || req.headers['sec-fetch-site'] === 'cross-site') {
     return sendJson(res, 403, { error: { type: 'permission_error', message: '不允许跨站访问' } });
@@ -1775,6 +2198,7 @@ export async function dispatchRequest(req, res, context = {}) {
   res.setHeader('x-content-type-options', 'nosniff');
   res.setHeader('referrer-policy', 'no-referrer');
   res.setHeader('x-frame-options', 'DENY');
+  res.setHeader('content-security-policy', CSP_HEADER);
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
@@ -1793,13 +2217,41 @@ export async function dispatchRequest(req, res, context = {}) {
   const messagesPath = req.method === 'POST' && MESSAGES_POST_ALIASES.get(url.pathname);
   if (messagesPath) url.pathname = messagesPath;
 
-  const inference = INFERENCE_ROUTES.has(url.pathname) || /^\/v1\/responses\/[^/]+$/.test(url.pathname);
+  const inference = INFERENCE_ROUTES.has(url.pathname) || isResponsesItemRequest(req, url.pathname);
   const authenticateFn = auth.authenticate || ctx.authenticate || (() => ({ key: {} }));
-  const authRes = authenticateFn(req, !inference);
-  if (authRes.error) return sendJson(res, authRes.error.status, { error: authRes.error });
 
-  const isLoopback = auth.isLoopbackReq || ctx.isLoopbackReq;
-  if (!inference && isLoopback && !isLoopback(req) && process.env.ALLOW_REMOTE_ADMIN !== '1') {
+  // 认证失败限速：非回环来源在窗口内连续鉴权失败达阈值后直接 429（回环地址豁免）
+  const isLoopback = auth.isLoopbackReq || ctx.isLoopbackReq || (r => isLoopbackIp(r?.socket?.remoteAddress));
+  const getReqIpFn = auth.getReqIp || ctx.getReqIp;
+  const clientIp = getReqIpFn ? getReqIpFn(req) : String(req.socket?.remoteAddress || '');
+  const limitAuth = !isLoopback(req);
+  if (limitAuth) {
+    const rl = AUTH_FAIL_LIMITER.check(clientIp);
+    if (rl.blocked) {
+      return sendJson(res, 429, {
+        error: {
+          message: 'too many failed authentication attempts',
+          type: 'rate_limit_error',
+          hint: `该来源 IP 因连续鉴权失败被临时限速，请 ${rl.retryAfterSec} 秒后重试`,
+        },
+      }, { 'retry-after': String(rl.retryAfterSec) });
+    }
+  }
+
+  const authRes = authenticateFn(req, !inference);
+  if (authRes.error) {
+    // 仅 401（缺失/无效 Key）计入失败：这是暴力猜 Key 的信号；403（停用/过期/额度/权限不足）是有效 Key 的正常拒绝，不计
+    if (limitAuth && authRes.error.status === 401) {
+      const rl = AUTH_FAIL_LIMITER.fail(clientIp);
+      if (rl.blocked) console.warn(`[auth] 来源 ${clientIp || '-'} 鉴权失败达上限，已限速 ${rl.retryAfterSec}s`);
+    }
+    return sendJson(res, authRes.error.status, { error: authRes.error });
+  }
+  if (limitAuth) AUTH_FAIL_LIMITER.reset(clientIp);
+
+  // 管理端点默认只允许本机回环；非回环且未显式开启 ALLOW_REMOTE_ADMIN=1 时拒绝。
+  // 注意：此处必须是「非回环才拒绝」。写成 isLoopback(req) 会导致本机登录全部 403。
+  if (!inference && typeof isLoopback === 'function' && !isLoopback(req) && process.env.ALLOW_REMOTE_ADMIN !== '1') {
     return sendJson(res, 403, { error: { message: '远程管理未启用', type: 'permission_error' } });
   }
   req.apiKey = authRes.key;
@@ -1813,10 +2265,10 @@ export async function dispatchRequest(req, res, context = {}) {
   const legacyKey = auth.LEGACY_KEY ?? ctx.LEGACY_KEY ?? '';
   req.keyScope = createHash('sha256').update(authRes.key === legacyKeyObj ? legacyKey : (authRes.key?.key || '')).digest('hex');
 
-  // 4. API Keys 管理路由
-  if (url.pathname === '/v1/keys' || url.pathname.startsWith('/v1/keys/')) {
-    return await handleAdmin(req, res, url, null, ctx);
-  }
+  // 各领域 handler 未命中路由时返回 false，统一回 404（不留下挂起的请求）
+  const orNotFound = handled => handled || sendJson(res, 404, { error: { message: 'Not found', type: 'invalid_request_error' } });
+
+  const isKeysPath = url.pathname === '/v1/keys' || url.pathname.startsWith('/v1/keys/');
 
   if (inference && req.apiKey !== legacyKeyObj && keys?.noteRequest) {
     const getReqIpFn = auth.getReqIp || ctx.getReqIp;
@@ -1824,11 +2276,22 @@ export async function dispatchRequest(req, res, context = {}) {
   }
 
   const clientGoneFn = auth.onClientGone || ctx.onClientGone || onClientGone;
-  const gone = clientGoneFn(res);
+  const gone = isKeysPath ? null : clientGoneFn(res);
   const api = req.method === 'POST' && COMPLETION_APIS.get(url.pathname);
   const usage = api ? { api, startedAt: Date.now(), attempts: 0, input_tokens: 0, output_tokens: 0 } : null;
 
+  // 核心模型与推理端点（供下方路由匹配与错误脱敏判定共用）
+  const isInference = (req.method === 'GET' && url.pathname === '/v1/models')
+    || (req.method === 'POST' && url.pathname === '/v1/chat/completions')
+    || (req.method === 'POST' && url.pathname === '/v1/responses')
+    || isResponsesItemRequest(req, url.pathname)
+    || (req.method === 'POST' && (url.pathname === '/v1/messages' || url.pathname === '/v1/messages/count_tokens'));
+
   try {
+    // 4. API Keys 管理路由
+    if (isKeysPath) {
+      return orNotFound(await handleAdmin(req, res, url, null, ctx));
+    }
     // 5. 需鉴权的基础信息探活
     if (req.method === 'GET' && url.pathname === '/healthz') {
       return await handleStatic(req, res, url, ctx);
@@ -1840,7 +2303,7 @@ export async function dispatchRequest(req, res, context = {}) {
     const isFetchPath = url.pathname === '/v1/tools/fetch' || url.pathname === '/tools/fetch'
       || url.pathname === '/v1/fetch' || url.pathname === '/fetch';
     if (isSearchPath || isFetchPath) {
-      return await handleTools(req, res, url, null, ctx, gone.signal);
+      return orNotFound(await handleTools(req, res, url, null, ctx, gone.signal));
     }
 
     // 7. 账号管理、KYC、过CF验证与调度池管理
@@ -1848,23 +2311,17 @@ export async function dispatchRequest(req, res, context = {}) {
     const isCfVerifyPath = url.pathname.startsWith('/v1/cfverify/');
     const isPoolPath = url.pathname === '/v1/pool';
     if (isAccountsPath || isCfVerifyPath || isPoolPath) {
-      return await handleAdmin(req, res, url, null, ctx);
+      return orNotFound(await handleAdmin(req, res, url, null, ctx));
     }
 
     // 8. 审计与用量流水
     const isLogsPath = url.pathname === '/v1/operations' || url.pathname === '/v1/operations/clear'
       || url.pathname === '/v1/usage' || url.pathname === '/v1/usage/logs';
     if (isLogsPath) {
-      return await handleLogs(req, res, url, ctx);
+      return orNotFound(await handleLogs(req, res, url, ctx));
     }
 
     // 9. 核心模型与推理端点
-    const isInference = (req.method === 'GET' && url.pathname === '/v1/models')
-      || (req.method === 'POST' && url.pathname === '/v1/chat/completions')
-      || (req.method === 'POST' && url.pathname === '/v1/responses')
-      || (req.method === 'GET' && url.pathname.startsWith('/v1/responses/'))
-      || (req.method === 'POST' && (url.pathname === '/v1/messages' || url.pathname === '/v1/messages/count_tokens'));
-
     if (isInference) {
       return await handleInference(req, res, url, null, usage, ctx, gone);
     }
@@ -1884,38 +2341,35 @@ export async function dispatchRequest(req, res, context = {}) {
       console.warn(`[req] ${String(e?.message || e).slice(0, 200)}（连接已断，跳过回写）`);
       return;
     }
-    const msg = String(e?.message || e);
+    let msg = String(e?.message || e);
     const kind = e.kind;
     const code = errorStatusFn(e);
 
     let hint;
     let retryAfter;
     if (code === 429) {
-      const m = /resetsAt\\?":\s*(\d+)/.exec(msg);
-      const resetsAt = m ? +m[1] : null;
-      if (kind === 'concurrency' || /resetsAt\\?":\s*null/.test(msg)) {
-        hint = '账号短期并发/速率窗口已满（不是配额用尽），通常 1 分钟内自动恢复；代理已对该账号退避并换号，稍后重试即可';
-        retryAfter = 2;
+      retryAfter = retryAfterSeconds(e.retryAt) ?? 2;
+      if (kind === 'concurrency') {
+        hint = '上游并发已满，请按 Retry-After 等待';
       } else if (/no eligible account/i.test(msg)) {
-        const st = pool?.status ? pool.status() : {};
-        const nextAt = st.next_restore_at;
-        const exh = st.exhausted_pool || 0;
-        hint = exh
-          ? `有效池已空：${exh} 个账号因配额耗尽进了 429 耗尽池`
-            + (nextAt ? `，最早 ${new Date(nextAt).toLocaleString('zh-CN')} 自动回池` : '')
-            + '；其余账号在冷却中。可加账号或等恢复'
-          : '所有账号都不可调度（冷却中/403 被自动禁用/低于额度阈值），可查看 GET /v1/accounts、加账号或等冷却结束';
-        retryAfter = 2;
-      } else if (resetsAt && resetsAt * 1000 > Date.now()) {
-        hint = `账号 5 小时配额已用尽，预计 ${new Date(resetsAt * 1000).toLocaleTimeString('zh-CN')} 恢复；可加账号或等重置`;
-        retryAfter = 2;
+        // 不对外透露账号池规模与耗尽情况
+        hint = 'Service busy, please retry later';
+      } else if (e.resetsAt > Date.now()) {
+        hint = '上游配额窗口未恢复，请按 Retry-After 等待';
       } else {
-        hint = '账号冷却中（配额用尽），可加账号或稍后重试';
-        retryAfter = 2;
+        hint = '上游正在限流，请按 Retry-After 等待';
       }
+      if (isInference) msg = 'Rate limited. Please try again later.';
     } else if (code === 401) {
       hint = '所有账号登录态失效，请在账号池中更新已授权的会话'
         + '（401/403 连续 3 次的账号会被自动禁用 60 分钟，PATCH /v1/accounts/{id} {"enabled":true} 可立即恢复）';
+    }
+
+    // 推理路径的 5xx 错误脱敏：不向客户端暴露上游响应体 / DNS 错误 / 内部路径；完整信息保留在 usage.error 与本地日志
+    if (isInference && code >= 500) {
+      console.warn(`[req] 推理请求失败 (${code})，已对外脱敏: ${msg.slice(0, 300)}`);
+      msg = 'Upstream request failed';
+      hint = undefined;
     }
 
     return sendJson(res, code, {
@@ -1929,7 +2383,7 @@ export async function dispatchRequest(req, res, context = {}) {
     if (usage) {
       const status = gone.signal.aborted ? 499 : (usage.status ?? res.statusCode);
       const error = status === 499 ? 'client disconnected' : usage.error || (status >= 400 ? http.STATUS_CODES[status] : '');
-      const recordCompletionFn = completionEngine?.recordCompletion || ctx.recordCompletion;
+      const recordCompletionFn = completionEngine?.recordCompletion?.bind(completionEngine) || ctx.recordCompletion;
       if (recordCompletionFn) recordCompletionFn(usage, status, error);
     }
   }

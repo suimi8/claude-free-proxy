@@ -138,12 +138,34 @@ export function getConversationKey(arg1, arg2) {
   if (body.conversation_id) return `c:${body.conversation_id}`;
   if (body.chat_id) return `c:${body.chat_id}`;
 
+function systemPartToText(part) {
+  if (typeof part === 'string') return part;
+  if (!part || typeof part !== 'object') return '';
+  if (typeof part.text === 'string') return part.text;
+  if (typeof part.content === 'string') return part.content;
+  if (Array.isArray(part.content)) return part.content.map(systemPartToText).filter(Boolean).join('\n');
+  return JSON.stringify(part);
+}
+
+function extractSystemFingerprintText(body, msgs) {
+  if (typeof body.system === 'string') return body.system;
+  if (Array.isArray(body.system)) {
+    return body.system.map(systemPartToText).filter(Boolean).join('\n');
+  }
+  const sysMsgs = msgs.filter(m => m && (m.role === 'system' || m.role === 'developer'));
+  if (!sysMsgs.length) return '';
+  return sysMsgs
+    .map(m => Array.isArray(m.content) ? m.content.map(systemPartToText).filter(Boolean).join('\n') : systemPartToText(m.content))
+    .filter(Boolean)
+    .join('\n');
+}
+
   // 2. 稳定的前置消息指纹（跨轮次绝对不变）
   // 无论对话扩展多少轮，首条用户指令 (messages[0]) 或 system 设定始终是整条会话树的锚点
   const msgs = Array.isArray(body.messages) ? body.messages : [];
   const firstUser = msgs.find(m => m && m.role === 'user');
   if (firstUser) {
-    const sys = typeof body.system === 'string' ? body.system.slice(0, 100) : '';
+    const sys = extractSystemFingerprintText(body, msgs).slice(0, 100);
     const userContent = typeof firstUser.content === 'string'
       ? firstUser.content
       : JSON.stringify(firstUser.content || '');

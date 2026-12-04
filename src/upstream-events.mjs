@@ -5,6 +5,11 @@ const MAX_FRAME = 8 * 1024 * 1024,
 const IDLE = Symbol('idle');
 const bad = (reason) =>
   Object.assign(new Error(`Invalid upstream stream: ${reason}`), { kind: 'upstream_stream', status: 502 });
+function interrupted(clock, transportCause, cause, partialFrame = false) {
+  return Object.assign(bad('transport interrupted'), {
+    code: 'UPSTREAM_TRANSPORT_INTERRUPTED', transportCause, transportPhase: clock.phase, cause, partialFrame,
+  });
+}
 const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const DELTA_FIELDS = [
   'partial_json', 'input', 'signature', 'text', 'thinking', 'summary',
@@ -71,9 +76,10 @@ function toolArgumentFragment(d, blockIndex, block, sourceId) {
   const allowed = new Set(['type', ...TOOL_ARGUMENT_FIELDS, ...TOOL_DELTA_METADATA]);
   if (Object.keys(d).some((key) => !allowed.has(key))) return null;
 
+  const allowedNames = new Map([[block.name, null]]);
   for (const key of ['name', 'tool_name', 'function_name']) {
     if (d[key] === undefined) continue;
-    if (typeof d[key] !== 'string' || resolveToolName(d[key], new Map([[block.name, null]])) !== block.name)
+    if (typeof d[key] !== 'string' || !resolveToolName(d[key], allowedNames))
       return null;
   }
   for (const key of ['id', 'tool_use_id', 'tool_call_id', 'call_id', 'content_block_id']) {
@@ -90,11 +96,14 @@ function invalidMessageStopReason(ev, state) {
   const token = typeof reason === 'string' ? safeTypeToken(reason) : typeof reason;
   return bad(`invalid message stop reason (stop_reason=${token}, started=${state.started}, open_blocks=${state.openBlocks}, reason_seen=${state.reasonSeen})`);
 }
-function resolveToolName(name, declared) {
-  if (typeof name === 'string' && declared.has(name)) return name;
-  if (name == null || (typeof name === 'string' && !name.trim()))
-    return declared.size === 1 ? declared.keys().next().value : null;
-  if (typeof name !== 'string') return null;
+// 托管工具名（web_search / tool_search 等）在本链路没有执行器，禁止参与短名归一：
+// 否则 tool_search 会被误派给某个 MCP 服务里的同名工具（例如 mcp__binance__tool_search）。
+const RESERVED_TOOL_NAMES = new Set([
+  'tool_search', 'web_search', 'web_search_preview', 'local_shell',
+  'image_generation', 'computer_use', 'file_search', 'code_interpreter', 'mcp',
+]);
+function stripToolPrefix(name) {
+  if (typeof name !== 'string') return '';
   let candidate = name.trim();
   for (const prefix of ['functions.', 'function.']) {
     if (candidate.toLowerCase().startsWith(prefix)) {
@@ -102,9 +111,254 @@ function resolveToolName(name, declared) {
       break;
     }
   }
+  return candidate;
+}
+function resolveToolName(name, declared) {
+  if (typeof name === 'string' && declared.has(name)) return name;
+  if (name == null || (typeof name === 'string' && !name.trim())) {
+    if (declared.size !== 1) return null;
+    const only = declared.keys().next().value;
+    console.warn(`[tool-guard] 上游工具块缺少 name，按唯一已声明工具回填: ${only}`);
+    return only;
+  }
+  if (typeof name !== 'string') return null;
+  const candidate = stripToolPrefix(name);
   const normalized = candidate.toLowerCase();
   const matches = [...declared.keys()].filter((toolName) => toolName.toLowerCase() === normalized);
-  return matches.length === 1 ? matches[0] : null;
+  if (matches.length === 1) return matches[0];
+  if (RESERVED_TOOL_NAMES.has(normalized)) {
+    console.warn(`[tool-guard] 托管工具名不在本链路可用（不参与短名归一）: ${candidate}`);
+    return null;
+  }
+  // 唯一后缀容忍：模型常省略 MCP 命名空间前缀（report_install -> mcp__srv__report_install）。
+  // 只有恰好命中一个已声明工具时才回填，避免把调用派给错误工具。
+  const lastSeg = (toolName) => toolName.toLowerCase().slice(toolName.lastIndexOf('__') + 2);
+  const tail = [...declared.keys()].filter((toolName) => lastSeg(toolName) === normalized);
+  if (tail.length === 1) {
+    console.warn(`[tool-guard] 短名容忍: ${candidate} -> ${tail[0]}`);
+    return tail[0];
+  }
+  if (tail.length > 1) {
+    console.warn(`[tool-guard] 短名有歧义，拒绝执行: ${candidate}（候选: ${tail.slice(0, 5).join(', ')}）`);
+  }
+  console.warn(`[tool-guard] 未声明的工具名: ${candidate.slice(0, 80)}；已声明: ${[...declared.keys()].slice(0, 8).join(', ') || '(none)'}${declared.size > 8 ? '…' : ''}`);
+  return null;
+}
+
+const SANDBOX_ALIAS_NAMES = new Set([
+  'str_replace', 'create_file', 'file_create', 'view', 'bash_tool',
+  'str_replace_based_edit_tool', 'str_replace_editor',
+]);
+
+const SANDBOX_TOOL_SUGGESTIONS = {
+  str_replace: ['Edit', 'edit_file', 'edit', 'replace_in_file', 'apply_patch', 'exec_command', 'shell_command', 'Write'],
+  str_replace_based_edit_tool: ['Edit', 'Read', 'Write', 'edit_file', 'read_file', 'write_file', 'apply_patch', 'exec_command'],
+  str_replace_editor: ['Edit', 'Read', 'Write', 'edit_file', 'read_file', 'write_file', 'apply_patch', 'exec_command'],
+  create_file: ['Write', 'write_file', 'write_to_file', 'Edit', 'apply_patch', 'exec_command', 'shell_command'],
+  file_create: ['Write', 'write_file', 'write_to_file', 'Edit', 'apply_patch', 'exec_command', 'shell_command'],
+  view: ['Read', 'read_file', 'exec_command', 'shell_command', 'Glob', 'Grep'],
+  bash_tool: ['Bash', 'exec_command', 'shell_command', 'PowerShell', 'bash', 'shell', 'run_command'],
+  present_files: ['Write', 'Read', 'exec_command', 'shell_command'],
+  repl: ['Bash', 'exec_command', 'shell_command', 'PowerShell'],
+};
+
+const EDIT_TARGETS = ['Edit', 'edit_file', 'edit', 'replace_in_file', 'file_edit'];
+const EDIT_PROP_GROUPS = [
+  ['file_path', 'path', 'filepath', 'file', 'target_file'],
+  ['old_string', 'old_str', 'old_text', 'search', 'target_content'],
+  ['new_string', 'new_str', 'new_text', 'replacement', 'replacement_content'],
+];
+
+const WRITE_TARGETS = ['Write', 'write_file', 'write_to_file', 'file_write', 'write'];
+const WRITE_PROP_GROUPS = [
+  ['file_path', 'path', 'filepath', 'file', 'target_file'],
+  ['content', 'file_text', 'text', 'contents'],
+];
+
+const READ_TARGETS = ['Read', 'read_file', 'file_read', 'read'];
+const READ_PROP_GROUPS = [
+  ['file_path', 'path', 'filepath', 'file', 'target_file'],
+];
+
+const BASH_TARGETS = ['Bash', 'exec_command', 'shell_command', 'bash', 'run_shell_command', 'execute_bash', 'shell', 'run_command'];
+const BASH_PROP_GROUPS = [
+  ['command', 'cmd'],
+];
+
+function firstString(raw, keys) {
+  for (const key of keys) {
+    if (Object.hasOwn(raw, key) && typeof raw[key] === 'string') return raw[key];
+  }
+  return null;
+}
+
+function findDeclaredTarget(declared, preferredNames, requiredPropGroups) {
+  if (!declared?.size) return null;
+  for (const preferred of preferredNames) {
+    let actualName = null;
+    if (declared.has(preferred)) {
+      actualName = preferred;
+    } else {
+      const lower = preferred.toLowerCase();
+      const ciMatches = [...declared.keys()].filter((k) => k.toLowerCase() === lower);
+      if (ciMatches.length === 1) actualName = ciMatches[0];
+    }
+    if (!actualName) continue;
+    const schema = declared.get(actualName);
+    const props = object(schema?.properties) ? schema.properties : null;
+    if (!props) continue;
+    const keys = [];
+    let allMatched = true;
+    for (const group of requiredPropGroups) {
+      const matchedKey = group.find((k) => Object.hasOwn(props, k));
+      if (!matchedKey) {
+        allMatched = false;
+        break;
+      }
+      keys.push(matchedKey);
+    }
+    if (allMatched) return { name: actualName, schema, props, keys };
+  }
+  return null;
+}
+
+function hasSandboxAliasCandidate(aliasKey, declared) {
+  if (!SANDBOX_ALIAS_NAMES.has(aliasKey) || !declared?.size) return false;
+  if (aliasKey === 'str_replace') return !!findDeclaredTarget(declared, EDIT_TARGETS, EDIT_PROP_GROUPS);
+  if (aliasKey === 'create_file' || aliasKey === 'file_create') {
+    return !!findDeclaredTarget(declared, WRITE_TARGETS, WRITE_PROP_GROUPS);
+  }
+  if (aliasKey === 'view') return !!findDeclaredTarget(declared, READ_TARGETS, READ_PROP_GROUPS);
+  if (aliasKey === 'bash_tool') return !!findDeclaredTarget(declared, BASH_TARGETS, BASH_PROP_GROUPS);
+  if (aliasKey === 'str_replace_based_edit_tool' || aliasKey === 'str_replace_editor') {
+    return !!(
+      findDeclaredTarget(declared, EDIT_TARGETS, EDIT_PROP_GROUPS) ||
+      findDeclaredTarget(declared, WRITE_TARGETS, WRITE_PROP_GROUPS) ||
+      findDeclaredTarget(declared, READ_TARGETS, READ_PROP_GROUPS)
+    );
+  }
+  return false;
+}
+
+function translateSandboxEdit(raw, declared) {
+  if (!object(raw)) return null;
+  const target = findDeclaredTarget(declared, EDIT_TARGETS, EDIT_PROP_GROUPS);
+  if (!target) return null;
+  const pathVal = firstString(raw, ['path', 'file_path', 'filepath']);
+  if (!pathVal || !pathVal.trim().length) return null;
+  const oldVal = firstString(raw, ['old_str', 'old_string']);
+  if (oldVal === null || !oldVal.length) return null;
+  const rawNew = Object.hasOwn(raw, 'new_str')
+    ? raw.new_str
+    : (Object.hasOwn(raw, 'new_string') ? raw.new_string : undefined);
+  if (rawNew !== undefined && typeof rawNew !== 'string') return null;
+  const newVal = rawNew ?? '';
+  const [pathKey, oldKey, newKey] = target.keys;
+  const args = { [pathKey]: pathVal, [oldKey]: oldVal, [newKey]: newVal };
+  if (typeof raw.replace_all === 'boolean' && Object.hasOwn(target.props, 'replace_all')) {
+    args.replace_all = raw.replace_all;
+  }
+  return { name: target.name, schema: target.schema, args };
+}
+
+function translateSandboxWrite(raw, declared) {
+  if (!object(raw)) return null;
+  const target = findDeclaredTarget(declared, WRITE_TARGETS, WRITE_PROP_GROUPS);
+  if (!target) return null;
+  const pathVal = firstString(raw, ['path', 'file_path', 'filepath']);
+  if (!pathVal || !pathVal.trim().length) return null;
+  const contentVal = firstString(raw, ['file_text', 'content', 'text']);
+  if (contentVal === null) return null;
+  const [pathKey, contentKey] = target.keys;
+  return {
+    name: target.name,
+    schema: target.schema,
+    args: { [pathKey]: pathVal, [contentKey]: contentVal },
+  };
+}
+
+function translateSandboxRead(raw, declared) {
+  if (!object(raw)) return null;
+  const target = findDeclaredTarget(declared, READ_TARGETS, READ_PROP_GROUPS);
+  if (!target) return null;
+  const pathVal = firstString(raw, ['path', 'file_path', 'filepath']);
+  if (!pathVal || !pathVal.trim().length) return null;
+  const [pathKey] = target.keys;
+  const args = { [pathKey]: pathVal };
+  if (raw.view_range !== undefined) {
+    if (
+      !Array.isArray(raw.view_range) ||
+      raw.view_range.length !== 2 ||
+      !Number.isInteger(raw.view_range[0]) ||
+      !Number.isInteger(raw.view_range[1])
+    ) {
+      return null;
+    }
+    const [start, end] = raw.view_range;
+    if (start < 1 || (end !== -1 && end < start)) return null;
+    if (Object.hasOwn(target.props, 'offset')) args.offset = start;
+    else if (Object.hasOwn(target.props, 'start_line')) args.start_line = start;
+    if (end !== -1) {
+      if (Object.hasOwn(target.props, 'limit')) args.limit = end - start + 1;
+      else if (Object.hasOwn(target.props, 'end_line')) args.end_line = end;
+    }
+  }
+  return { name: target.name, schema: target.schema, args };
+}
+
+function translateSandboxBash(raw, declared) {
+  if (!object(raw)) return null;
+  const target = findDeclaredTarget(declared, BASH_TARGETS, BASH_PROP_GROUPS);
+  if (!target) return null;
+  const cmdVal = firstString(raw, ['command', 'cmd']);
+  if (!cmdVal || !cmdVal.trim().length) return null;
+  const [cmdKey] = target.keys;
+  const args = { [cmdKey]: cmdVal };
+  if (typeof raw.description === 'string' && Object.hasOwn(target.props, 'description')) {
+    args.description = raw.description;
+  }
+  if (typeof raw.workdir === 'string' && Object.hasOwn(target.props, 'workdir')) {
+    args.workdir = raw.workdir;
+  }
+  return { name: target.name, schema: target.schema, args };
+}
+
+function translateSandboxToolCall(aliasKey, rawValue, declared) {
+  if (!object(rawValue)) return null;
+  if (aliasKey === 'str_replace') return translateSandboxEdit(rawValue, declared);
+  if (aliasKey === 'create_file' || aliasKey === 'file_create') return translateSandboxWrite(rawValue, declared);
+  if (aliasKey === 'view') return translateSandboxRead(rawValue, declared);
+  if (aliasKey === 'bash_tool') return translateSandboxBash(rawValue, declared);
+  if (aliasKey === 'str_replace_based_edit_tool' || aliasKey === 'str_replace_editor') {
+    if (rawValue.command === 'str_replace') return translateSandboxEdit(rawValue, declared);
+    if (rawValue.command === 'create') return translateSandboxWrite(rawValue, declared);
+    if (rawValue.command === 'view') return translateSandboxRead(rawValue, declared);
+    return null;
+  }
+  return null;
+}
+
+// 为被拒绝的调用给出相近的已声明工具名，避免模型反复盲调
+function suggestTools(name, declared) {
+  const raw = stripToolPrefix(name).toLowerCase();
+  if (!raw) return [];
+  if (RESERVED_TOOL_NAMES.has(raw)) return []; // 托管工具不做"相近工具"暗示，避免再指向错误工具
+  const keys = [...declared.keys()];
+  const hints = SANDBOX_TOOL_SUGGESTIONS[raw];
+  if (hints) {
+    const out = [];
+    for (const hint of hints) {
+      const hintLower = hint.toLowerCase();
+      const matched = keys.find((k) => k.toLowerCase() === hintLower);
+      if (matched && !out.includes(matched)) out.push(matched);
+      if (out.length >= 3) break;
+    }
+    return out;
+  }
+  const lastSeg = (toolName) => toolName.toLowerCase().slice(toolName.lastIndexOf('__') + 2);
+  const same = keys.filter((toolName) => lastSeg(toolName) === raw);
+  const contains = keys.filter((toolName) => !same.includes(toolName) && toolName.toLowerCase().includes(raw));
+  return [...same, ...contains].slice(0, 3);
 }
 function uniqueToolId(id, index, used) {
   if (typeof id === 'string' && id.trim() && !used.has(id)) return id;
@@ -257,19 +511,37 @@ function stalled(clock) {
   return err;
 }
 
-async function readBy(reader, deadline) {
+function clientGoneError() {
+  return Object.assign(new Error('client disconnected'), {
+    name: 'AbortError', kind: 'client_gone', status: 499,
+  });
+}
+
+async function readBy(reader, deadline, signal) {
+  if (signal?.aborted) throw clientGoneError();
   const remaining = deadline - Date.now();
   if (remaining <= 0) return IDLE;
   let timer;
+  let onAbort;
   try {
-    return await Promise.race([
+    const racers = [
       reader.read(),
       new Promise((resolve) => {
         timer = setTimeout(resolve, remaining, IDLE);
       }),
-    ]);
+    ];
+    if (signal && typeof signal.addEventListener === 'function') {
+      racers.push(new Promise((_, reject) => {
+        onAbort = () => reject(clientGoneError());
+        signal.addEventListener('abort', onAbort, { once: true });
+      }));
+    }
+    return await Promise.race(racers);
   } finally {
     clearTimeout(timer);
+    if (onAbort && signal && typeof signal.removeEventListener === 'function') {
+      signal.removeEventListener('abort', onAbort);
+    }
   }
 }
 
@@ -287,24 +559,16 @@ async function* frames(stream, clock, options = {}) {
       const grace = !size && clock.graceAt !== null && clock.graceAt <= clock.stallAt;
       let r;
       try {
-        r = await readBy(reader, grace ? clock.graceAt : clock.stallAt);
+        r = await readBy(reader, grace ? clock.graceAt : clock.stallAt, options?.signal);
       } catch (error) {
         if (options?.signal?.aborted || error?.name === 'AbortError' || error?.kind === 'client_gone') {
-          const clientErr = Object.assign(new Error('client disconnected'), {
-            name: 'AbortError', kind: 'client_gone', status: 499,
-          });
-          throw clientErr;
+          throw clientGoneError();
         }
         // 关键保护：若流已正常闭合并标记 ended，后续由于上游远端关闭连接引发的 socket close 绝不视为断流异常
         if (clock.ended) {
           return;
         }
-        const interrupted = bad('transport interrupted');
-        interrupted.code = 'UPSTREAM_TRANSPORT_INTERRUPTED';
-        interrupted.transportCause = error?.code || error?.message || 'unknown';
-        interrupted.transportPhase = clock.phase;
-        interrupted.cause = error;
-        throw interrupted;
+        throw interrupted(clock, error?.code || error?.message || 'unknown', error, size > 0);
       }
       if (r === IDLE) {
         if (clock.ended) return;
@@ -313,7 +577,7 @@ async function* frames(stream, clock, options = {}) {
         return;
       }
       if (r.done) {
-        if (size) throw bad('incomplete SSE frame');
+        if (size && !clock.ended) throw interrupted(clock, 'incomplete SSE frame', undefined, true);
         return;
       }
       const bytes = Buffer.from(r.value.buffer, r.value.byteOffset, r.value.byteLength);
@@ -365,6 +629,25 @@ async function* frames(stream, clock, options = {}) {
   }
 }
 
+function validateToolArgsObject(value, schema) {
+  if (
+    !object(value) ||
+    (Array.isArray(schema?.required) && schema.required.some((k) => !Object.hasOwn(value, k)))
+  ) {
+    return 'invalid or missing required tool arguments';
+  }
+  // Only declared top-level JSON types are checked here; this is not a full JSON Schema validator.
+  for (const [k, desc] of Object.entries(schema?.properties || {})) {
+    if (!Object.hasOwn(value, k) || !desc?.type) continue;
+    const v = value[k],
+      types = Array.isArray(desc.type) ? desc.type : [desc.type];
+    const type = v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v;
+    if (!types.includes(type) && !(Number.isInteger(v) && types.includes('integer')))
+      return 'incorrect tool argument type';
+  }
+  return null;
+}
+
 function finishArgs(t) {
   const initial = t.start.content_block.input;
   if (!t.parts.length && initial === undefined) throw bad('missing tool arguments');
@@ -377,21 +660,8 @@ function finishArgs(t) {
   } catch {
     throw bad('incomplete tool arguments');
   }
-  if (
-    !object(value) ||
-    (Array.isArray(t.schema.required) && t.schema.required.some((k) => !Object.hasOwn(value, k)))
-  ) {
-    throw bad('invalid or missing required tool arguments');
-  }
-  // Only declared top-level JSON types are checked here; this is not a full JSON Schema validator.
-  for (const [k, desc] of Object.entries(t.schema.properties || {})) {
-    if (!Object.hasOwn(value, k) || !desc?.type) continue;
-    const v = value[k],
-      types = Array.isArray(desc.type) ? desc.type : [desc.type];
-    const type = v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v;
-    if (!types.includes(type) && !(Number.isInteger(v) && types.includes('integer')))
-      throw bad('incorrect tool argument type');
-  }
+  const errReason = validateToolArgsObject(value, t.schema);
+  if (errReason) throw bad(errReason);
   return args;
 }
 
@@ -404,26 +674,98 @@ export async function* validatedEvents(stream, tools = [], options = {}) {
   const declared = new Map(tools.map((t) => [t.name, t.input_schema || {}]));
   const open = new Map(),
     seen = new Set(),
-    toolIds = new Set();
+    toolIds = new Set(),
+    outIndexMap = new Map();
   let held = null,
     heldBytes = 0,
     argBytes = 0,
     executableTools = 0,
+    sandboxRemappedTools = 0,
+    sandboxDowngraded = 0,
+    nextOutIndex = 0,
     identity = null,
     pendingStart = null,
     lastWasTool = false,
     reason = false;
+  function remapEventIndex(ev) {
+    if (ev && typeof ev.index === 'number' && outIndexMap.has(ev.index)) {
+      const mapped = outIndexMap.get(ev.index);
+      return mapped === ev.index ? ev : { ...ev, index: mapped };
+    }
+    return ev;
+  }
+  function downgradeAliasToUnsupported(t, reasonMsg) {
+    console.warn(`[tool-guard] 沙箱工具参数无法映射: ${t.attempted} (${reasonMsg})`);
+    t.unsupported = true;
+    t.parts = null;
+    delete t.alias;
+    delete t.rawStart;
+    delete t.aliasCorrupt;
+    sandboxDowngraded += 1;
+    return false;
+  }
+  function finalizeAliasBlock(t) {
+    if (t.aliasCorrupt) return downgradeAliasToUnsupported(t, 'invalid tool delta');
+    const initial = t.rawStart.content_block.input;
+    if (!t.parts.length && initial === undefined) {
+      return downgradeAliasToUnsupported(t, 'missing tool arguments');
+    }
+    if (t.parts.length && initial != null && (!object(initial) || Object.keys(initial).length)) {
+      return downgradeAliasToUnsupported(t, 'ambiguous tool input');
+    }
+    const rawArgsStr = t.parts.length ? t.parts.join('') : JSON.stringify(initial);
+    let rawValue;
+    try {
+      rawValue = JSON.parse(rawArgsStr);
+    } catch {
+      return downgradeAliasToUnsupported(t, 'incomplete tool arguments');
+    }
+    const mapped = translateSandboxToolCall(t.alias, rawValue, declared);
+    if (!mapped) return downgradeAliasToUnsupported(t, 'no schema-compatible declared target');
+    const validationErr = validateToolArgsObject(mapped.args, mapped.schema);
+    if (validationErr) return downgradeAliasToUnsupported(t, validationErr);
+    console.warn(`[tool-guard] 沙箱工具别名兼容转换: ${t.attempted} -> ${mapped.name}`);
+    t.start = { ...t.rawStart, content_block: { ...t.rawStart.content_block, name: mapped.name } };
+    t.args = JSON.stringify(mapped.args);
+    t.parts = null;
+    delete t.alias;
+    delete t.rawStart;
+    delete t.aliasCorrupt;
+    executableTools += 1;
+    sandboxRemappedTools += 1;
+    return true;
+  }
+  function finalizeToolBlock(t) {
+    if (!t || t.unsupported || t.ignoredServerResult) return;
+    if (t.alias) {
+      finalizeAliasBlock(t);
+      return;
+    }
+    t.args = finishArgs(t);
+    t.parts = null;
+  }
   // Once a tool starts, hold the rest of the turn until commit. Preserve original START
   // order even when two tools' fragments/stops are interleaved. Text before it stays live.
   function* commit() {
     for (const entry of held || []) {
       if (entry.unsupported) {
-        // Never forward an undeclared call as executable; make the compatibility fallback visible.
+        // Never forward an undeclared call as executable; make a compatibility fallback that
+        // tells the model which declared names to use instead of looping on the same call.
+        const attemptedLower = String(entry.attempted || '').trim().toLowerCase();
+        let text;
+        if (RESERVED_TOOL_NAMES.has(attemptedLower)) {
+          text = '上游请求了一个不存在的工具调用；已忽略。请直接调用已声明工具（完整名），无需任何加载步骤。';
+        } else {
+          const suffix = entry.suggestion?.length
+            ? `。已声明的相近工具: ${entry.suggestion.join(', ')}；请直接用完整名字调用`
+            : '。本次请求没有声明这个工具，请改用已声明的工具，不要重复调用';
+          text = (entry.attempted ? `上游请求了本次请求未声明的工具「${entry.attempted}」；未执行该调用` : UNSUPPORTED_TOOL_TEXT.replace(/。$/, '')) + suffix;
+        }
         yield { type: 'content_block_start', index: entry.index, content_block: { type: 'text', text: '' } };
         yield {
           type: 'content_block_delta',
           index: entry.index,
-          delta: { type: 'text_delta', text: UNSUPPORTED_TOOL_TEXT },
+          delta: { type: 'text_delta', text },
         };
         yield { type: 'content_block_stop', index: entry.index };
         continue;
@@ -444,18 +786,21 @@ export async function* validatedEvents(stream, tools = [], options = {}) {
     if (!open.size) return true;
     for (const [index, t] of open) {
       if (!t) return false;
-      if (!t.unsupported) {
-        t.args = finishArgs(t);
-        t.parts = null;
+      if (!t.unsupported && !t.ignoredServerResult) {
+        finalizeToolBlock(t);
       }
       open.delete(index);
     }
     lastWasTool = true;
     return true;
   }
+  let graceExpired = false;
   try {
     for await (let ev of frames(stream, clock, options)) {
-      if (ev === IDLE) break;
+      if (ev === IDLE) {
+        graceExpired = true;
+        break;
+      }
       if (clock.ended) {
         // Optional timing diagnostics: drain metadata only, never accept content after the stop.
         if (Date.now() >= clock.stallAt) return;
@@ -521,10 +866,14 @@ export async function* validatedEvents(stream, tools = [], options = {}) {
         const errObj = ev.error || {};
         const errType = errObj.type || ev.error_type || 'upstream_error';
         const errMsg = errObj.message || ev.message || 'upstream reported an error';
+        // 400 类错误（上下文超限、参数无效、权限/认证、账单）换多少个账号都不会成功，
+        // 必须标记不可重试，否则会被 stream recovery 反复换号、叠加成十几次尝试直到客户端断连。
+        const permanent = /^(invalid_request_error|permission_error|authentication_error|billing_error|not_found_error)$/i.test(String(errType));
         const err = Object.assign(new Error(`upstream reported an error: [${errType}] ${errMsg}`), {
-          kind: 'transient',
-          code: 'UPSTREAM_ERROR_EVENT',
-          status: 502,
+          kind: permanent ? 'error' : 'transient',
+          code: permanent ? 'UPSTREAM_FATAL_ERROR' : 'UPSTREAM_ERROR_EVENT',
+          status: permanent ? 400 : 502,
+          retryable: !permanent,
           errorType: errType,
           rawError: errObj
         });
@@ -546,35 +895,86 @@ export async function* validatedEvents(stream, tools = [], options = {}) {
         clock.graceAt = null;
         lastWasTool = false;
         const cb = ev.content_block;
+        if (cb.type === 'tool_result') {
+          argBytes += Buffer.byteLength(JSON.stringify(cb));
+          if (argBytes > MAX_ARGS) throw bad('tool arguments too large');
+          open.set(ev.index, { ignoredServerResult: true, index: ev.index });
+          continue;
+        }
+        const outIndex = nextOutIndex++;
+        outIndexMap.set(ev.index, outIndex);
         if (cb.type === 'tool_use') {
           argBytes += Buffer.byteLength(JSON.stringify(cb));
           if (argBytes > MAX_ARGS) throw bad('tool arguments too large');
           const name = resolveToolName(cb.name, declared);
           if (!name) {
-            const t = { unsupported: true, index: ev.index };
+            const aliasKey = stripToolPrefix(cb.name).toLowerCase();
+            if (hasSandboxAliasCandidate(aliasKey, declared)) {
+              const id = uniqueToolId(cb.id, outIndex, toolIds);
+              toolIds.add(id);
+              const sourceId = typeof cb.id === 'string' && cb.id.trim() ? cb.id : null;
+              const t = {
+                alias: aliasKey,
+                index: outIndex,
+                attempted: typeof cb.name === 'string' ? cb.name.slice(0, 80) : '',
+                suggestion: suggestTools(cb.name, declared),
+                rawStart: { ...ev, index: outIndex, content_block: { ...cb, id } },
+                parts: [],
+                sourceId,
+                aliasCorrupt: false,
+              };
+              (held ??= []).push(t);
+              open.set(ev.index, t);
+              continue;
+            }
+            const t = {
+              unsupported: true, index: outIndex,
+              attempted: typeof cb.name === 'string' ? cb.name.slice(0, 80) : '',
+              suggestion: suggestTools(cb.name, declared),
+            };
             (held ??= []).push(t);
             open.set(ev.index, t);
             continue;
           }
-          const id = uniqueToolId(cb.id, ev.index, toolIds);
+          const id = uniqueToolId(cb.id, outIndex, toolIds);
           toolIds.add(id);
-          const start = { ...ev, content_block: { ...cb, id, name } };
+          const start = { ...ev, index: outIndex, content_block: { ...cb, id, name } };
           const sourceId = typeof cb.id === 'string' && cb.id.trim() ? cb.id : null;
-          const t = { start, parts: [], schema: declared.get(name), sourceId };
+          const t = { start, parts: [], schema: declared.get(name), sourceId, index: outIndex };
           executableTools++;
           (held ??= []).push(t);
           open.set(ev.index, t);
           continue;
         }
         open.set(ev.index, null);
+        ev = remapEventIndex(ev);
       } else if (ev.type === 'content_block_delta') {
         if (!open.has(ev.index)) throw bad('delta without an open block');
         const t = open.get(ev.index),
           d = ev.delta;
         if (t) {
+          if (t.ignoredServerResult) {
+            argBytes += Buffer.byteLength(JSON.stringify(ev));
+            if (argBytes > MAX_ARGS) throw bad('tool arguments too large');
+            continue;
+          }
           if (t.unsupported) {
             argBytes += Buffer.byteLength(JSON.stringify(ev));
             if (argBytes > MAX_ARGS) throw bad('tool arguments too large');
+            continue;
+          }
+          if (t.alias) {
+            argBytes += Buffer.byteLength(JSON.stringify(ev));
+            if (argBytes > MAX_ARGS) throw bad('tool arguments too large');
+            if (!t.aliasCorrupt) {
+              const partialJson = toolArgumentFragment(d, ev.index, t.rawStart.content_block, t.sourceId);
+              if (partialJson === TOOL_UPDATE_DELTA) continue;
+              if (partialJson === null) {
+                t.aliasCorrupt = true;
+                continue;
+              }
+              if (partialJson) t.parts.push(partialJson);
+            }
             continue;
           }
           const partialJson = toolArgumentFragment(d, ev.index, t.start.content_block, t.sourceId);
@@ -586,16 +986,18 @@ export async function* validatedEvents(stream, tools = [], options = {}) {
           continue;
         }
         if (d?.type === 'input_json_delta') throw bad('tool delta outside tool block');
+        ev = remapEventIndex(ev);
       } else if (ev.type === 'content_block_stop') {
         if (!open.has(ev.index)) throw bad('stop without an open block');
         const t = open.get(ev.index);
         open.delete(ev.index);
+        if (t?.ignoredServerResult) continue;
         if (t && !t.unsupported) {
-          t.args = finishArgs(t);
-          t.parts = null;
+          finalizeToolBlock(t);
         }
         lastWasTool = !!t || (!open.size && !!held);
         if (t) continue; // commit emits the complete block in start order
+        ev = remapEventIndex(ev);
       } else if (ev.type === 'message_delta' && ev.delta?.stop_reason) {
         if (!identity || reason || typeof ev.delta.stop_reason !== 'string')
           throw invalidMessageStopReason(ev, { started: !!identity, openBlocks: open.size, reasonSeen: reason });
@@ -606,13 +1008,18 @@ export async function* validatedEvents(stream, tools = [], options = {}) {
           // 容错降级为 end_turn，由下游伪工具提取器解析或作为正常文本结束，严禁抛错中断客户端连接
           ev = { ...ev, delta: { ...ev.delta, stop_reason: 'end_turn' } };
         }
-        if (executableTools && !['tool_use', 'end_turn', 'pause_turn'].includes(ev.delta.stop_reason))
+        const allowedToolStops = (sandboxRemappedTools > 0 || sandboxDowngraded > 0)
+          ? ['tool_use', 'end_turn', 'pause_turn', 'stop_sequence']
+          : ['tool_use', 'end_turn', 'pause_turn'];
+        if (executableTools && !allowedToolStops.includes(ev.delta.stop_reason))
           throw bad('tool turn ended without completing normally');
         reason = true;
         if (held) {
           const stopReason = executableTools
             ? 'tool_use'
-            : ev.delta.stop_reason === 'tool_use' ? 'end_turn' : ev.delta.stop_reason;
+            : (ev.delta.stop_reason === 'tool_use' || (sandboxDowngraded > 0 && ev.delta.stop_reason === 'stop_sequence'))
+              ? 'end_turn'
+              : ev.delta.stop_reason;
           ev = { ...ev, delta: { ...ev.delta, stop_reason: stopReason } };
         }
       } else if (ev.type === 'message_stop') {
@@ -620,10 +1027,10 @@ export async function* validatedEvents(stream, tools = [], options = {}) {
         yield* commit();
         if (held && !reason)
           yield { type: 'message_delta', delta: { stop_reason: executableTools ? 'tool_use' : 'end_turn', stop_sequence: null } };
-        yield ev;
-        if (process.env.SSE_END_ON_STOP !== '0') return;
         clock.ended = true;
         clock.graceAt = null;
+        yield ev;
+        if (process.env.SSE_END_ON_STOP !== '0') return;
         continue;
       }
       if (!held) yield ev;
@@ -633,48 +1040,24 @@ export async function* validatedEvents(stream, tools = [], options = {}) {
         held.push({ event: ev });
       }
     }
-    if (clock.ended) return;
-    // 关键自愈：若上游在 EOF 前已生成了完整的工具调用（所有参数块已闭合），或者正文块已全部闭合，直接 commit 并优雅封口！
-    if (held && executableTools && open.size === 0) {
-      yield* commit();
-      if (!reason) yield { type: 'message_delta', delta: { stop_reason: 'tool_use', stop_sequence: null } };
-      yield { type: 'message_stop' };
-      clock.ended = true;
-      return;
-    }
-    if (!held && seen.size > 0 && open.size === 0) {
-      yield* commit();
-      if (!reason) yield { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null } };
-      yield { type: 'message_stop' };
-      clock.ended = true;
-      return;
-    }
-    if (!held || open.size || clock.graceAt === null) throw bad('unexpected EOF before message completion');
-    yield* commit();
-    if (!reason) yield { type: 'message_delta', delta: { stop_reason: executableTools ? 'tool_use' : 'end_turn', stop_sequence: null } };
-    yield { type: 'message_stop' };
   } catch (e) {
+    if (clock.ended) return;
     if (options?.signal?.aborted || e?.kind === 'client_gone' || e.name === 'AbortError') {
-      const clientErr = Object.assign(new Error('client disconnected'), {
+      throw Object.assign(new Error('client disconnected'), {
         name: 'AbortError', kind: 'client_gone', status: 499,
       });
-      throw clientErr;
     }
-    // 关键自愈：若上游连接中断（transport interrupted），但已有完整的工具调用或所有正文块已闭合，优雅封口而非抛错崩溃
-    if ((held && executableTools && open.size === 0) || (seen.size > 0 && open.size === 0)) {
-      console.warn(`[stream] Upstream connection closed (${e?.message || e?.code}) after content completion; gracefully sealing message turn.`);
-      if (held) yield* commit();
-      if (!reason) yield { type: 'message_delta', delta: { stop_reason: executableTools ? 'tool_use' : 'end_turn', stop_sequence: null } };
-      yield { type: 'message_stop' };
-      clock.ended = true;
-      return;
-    }
-    if (e.kind || e.code) throw e;
-    const interrupted = bad('transport interrupted');
-    interrupted.code = 'UPSTREAM_TRANSPORT_INTERRUPTED';
-    interrupted.transportCause = e?.code || e?.message || 'unknown';
-    interrupted.transportPhase = clock.phase;
-    interrupted.cause = e;
-    throw interrupted;
+    // A terminal delta proves the turn ended; a closed content block alone does not.
+    if (e.code !== 'UPSTREAM_TRANSPORT_INTERRUPTED' || e.partialFrame || !reason || open.size) throw e;
   }
+  if (clock.ended) return;
+  if (options?.signal?.aborted) throw Object.assign(new Error('client disconnected'), {
+    name: 'AbortError', kind: 'client_gone', status: 499,
+  });
+  // Keep the tool-ping compatibility path only when its timer actually expired, not on EOF.
+  if (open.size || !(reason || (graceExpired && held)))
+    throw interrupted(clock, 'unexpected EOF before message completion');
+  yield* commit();
+  if (!reason) yield { type: 'message_delta', delta: { stop_reason: executableTools ? 'tool_use' : 'end_turn', stop_sequence: null } };
+  yield { type: 'message_stop' };
 }

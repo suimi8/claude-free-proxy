@@ -6,6 +6,13 @@ services:
       - "127.0.0.1:${PROXY_PORT:-8787}:8787"
     environment:
       ALLOW_REMOTE_ADMIN: "${ALLOW_REMOTE_ADMIN:-0}"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - proxy-data:/app/data
 volumes:

@@ -24,7 +24,9 @@ import {
   clientGoneError,
   createConversation,
   callCompletion,
+  upstreamError,
 } from './claude-web-client.mjs';
+import { recordUpstreamRateLimit, upstreamBackoffFor } from './upstream-backoff.mjs';
 
 let _defaultEngine = null;
 
@@ -212,7 +214,8 @@ export async function* normalizeSse(stream, acct, ctx, pool = null, options = {}
     }
   } finally {
     const { text: textTokens, thinking: thinkTokens, output: outTokens } = outputUsage();
-    if (acct && pool) {
+    // 仅当本次尝试确有产出时才累加（failover 时无产出的失败尝试不记账）
+    if (acct && pool && outTokens > 0) {
       if (typeof pool.addTokens === 'function') pool.addTokens(acct, 0, outTokens);
       else if (typeof pool.noteTokens === 'function') pool.noteTokens(acct, 0, outTokens);
     }
@@ -299,7 +302,7 @@ export function isThinkingOutput(ev) {
  * 等待并获取可用账号（带超时等待，让 429 冷却中的账号有机会恢复）
  * 兼容 (exclude, signal, preferredId, pool) 与 (pool, exclude, signal, preferredId) 两种调用形态
  */
-export async function acquireAccount(arg1, arg2, arg3, arg4) {
+export async function acquireAccount(arg1, arg2, arg3, arg4, retryDeadline = Infinity, checkAdmission = null, waitDeadline = Infinity) {
   let pool, exclude, signal, preferredId;
   if (arg1 && typeof arg1.acquire === 'function') {
     pool = arg1;
@@ -314,15 +317,45 @@ export async function acquireAccount(arg1, arg2, arg3, arg4) {
   }
   if (!pool) return null;
   const waitMs = +(pool?.data?.waitTimeoutMs ?? pool?.opts?.waitTimeoutMs ?? 30000);
-  const deadline = Date.now() + waitMs;
+  const deadline = Math.min(Date.now() + waitMs, retryDeadline, waitDeadline);
   for (;;) {
-    if (signal?.aborted) return null;
+    if (signal?.aborted || Date.now() >= retryDeadline) return null;
+    checkAdmission?.();
     const a = pool.acquire(exclude, preferredId);
     if (a) return a;
-    if (Date.now() >= deadline) return null;
-    await sleep(250);
+    const remaining = deadline - Date.now();
+    if (!(remaining > 0)) return null;
+    await sleep(Math.min(250, remaining));
   }
 }
+
+function makeRetryBudget(pool, attempts = 0) {
+  const configured = Number(pool?.data?.maxFailover ?? pool?.opts?.maxFailover ?? 3);
+  const window = Number(process.env.ACCOUNT_QUEUE_BUDGET_MS || 30_000);
+  const maxFailover = Number.isFinite(configured) ? Math.min(20, Math.max(0, Math.floor(configured))) : 3;
+  return { attempts, maxAttempts: 1 + maxFailover, windowMs: Number.isFinite(window) ? Math.max(0, window) : 30_000, deadline: Infinity };
+}
+
+function retryAllowed(budget) {
+  return budget.attempts < budget.maxAttempts && Date.now() < budget.deadline;
+}
+
+/**
+ * 429 自动换号开关（默认开启；设 FAILOVER_ON_429=0 恢复旧行为：429 直接上报客户端）。
+ * 撞到限流的账号已被池停用（配额型进耗尽池 / 瞬时型进短冷却），池里往往还有大量新鲜账号；
+ * 换号继续重试由 maxFailover 预算兜底，不会连环烧池。
+ */
+function failoverOn429() {
+  return process.env.FAILOVER_ON_429 !== '0';
+}
+
+// Start the window after the first failure, not at the start of a healthy long generation.
+function beginRetry(budget) {
+  if (budget.deadline === Infinity) budget.deadline = Date.now() + budget.windowMs;
+  return retryAllowed(budget);
+}
+
+const retryDelay = (ms, budget) => sleep(Math.min(ms, Math.max(0, budget.deadline - Date.now())));
 
 /**
  * 挂载首字输出前的自动故障转移流包装器（Stream Recovery）
@@ -331,6 +364,11 @@ export function attachStreamRecovery(run, body, model, signal, req, ctx, deps = 
   const engine = (this instanceof CompletionEngine ? this : null) || deps.engine || getDefaultEngine();
   const pool = deps.pool || engine?.pool;
   const runCompletionFn = deps.runCompletion || engine?.runCompletion || runCompletion;
+  const retryBudget = deps.retryBudget || makeRetryBudget(pool, 1);
+  const failedIds = new Set(deps.excludedAccounts || []);
+  if (run?.triedIds) for (const id of run.triedIds) failedIds.add(id);
+  const convSession = getConversationKey(body, req);
+  const convKey = deps.convKey ?? (convSession && `${req?.keyScope}:${convSession}`);
   let current = run;
   let consumed = false;
   const initialRelease = run.release;
@@ -348,6 +386,8 @@ export function attachStreamRecovery(run, body, model, signal, req, ctx, deps = 
       for (;;) {
         try {
           for await (const event of normalizeSse(current.stream, current.account, ctx, pool, { signal })) {
+            // HTTP 200 without output can still carry an in-band rate limit.
+            if (event.type === 'message_stop' || hasGeneratedOutput(event)) current.confirmRecovery?.();
             // ping 事件属于保活心跳包，不携带实质回答内容，优先下发给下游以重置客户端 SSE idle 计时器
             if (event.type === 'ping') {
               yield event;
@@ -380,6 +420,69 @@ export function attachStreamRecovery(run, body, model, signal, req, ctx, deps = 
           for (const buffered of pending) yield buffered;
           return;
         } catch (error) {
+          if (/^(rate_limit_error|concurrent_limit_reached|exceeded_limit)$/i.test(String(error.errorType)) || error.rawError?.status === 429) {
+            const limited = upstreamError(error.message, 429, JSON.stringify(error.rawError) || error.message);
+            const now = Date.now();
+            const resetsAt = limited.resetsAt > now && limited.resetsAt <= 8.64e15 ? limited.resetsAt : undefined;
+            const isGeneric429 = limited.kind !== 'concurrency' && !resetsAt;
+            const failed = current;
+            if (failed.account?.id) failedIds.add(failed.account.id);
+            const hasBackup = !pool || typeof pool.eligible !== 'function'
+              ? true
+              : pool.eligible(now, failedIds).length > 0;
+            // 429 自动换号（首字输出前）：
+            // 通用 429 且仍有可用备选账号（且非恢复探针）时，仅冷却当前账号并换号，绝不锁死全池；
+            // 已向客户端提交过输出、无可用备选账号、探针失败或重试预算耗尽时，才触发全局退避上报。
+            if (!committed && failoverOn429() && retries < 3 && !signal?.aborted
+                && (!isGeneric429 || (!failed.isProbe && hasBackup)) && beginRetry(retryBudget)) {
+              failed.release(false, limited, 'rate_limit', { accountOnly: isGeneric429 });
+              if (ctx) { ctx.status = 429; ctx.error = limited.message; }
+              if (convKey) CONV_ROUTING.delete(convKey);
+              retries++;
+              try {
+                console.log(`[stream] rate limit on ${failed.account.label} -> 429 自动换号至备选账号 (第${retries}次)`);
+                current = await runCompletionFn.call(engine, body, model, signal, req, ctx, [...failedIds], false, {
+                  ...deps,
+                  pool,
+                  engine,
+                  retryBudget,
+                  convKey,
+                });
+                if (current?.triedIds) for (const id of current.triedIds) failedIds.add(id);
+              } catch (retryError) {
+                console.warn(`[stream] pre-output recovery unavailable: kind=${retryError?.kind || 'unknown'} status=${retryError?.status || 0}`);
+                if (signal?.aborted) throw clientGoneError();
+                if (retryError?.code === 'UPSTREAM_RATE_BACKOFF' || (retryError?.status === 429 && retryError?.retryAt)) {
+                  throw retryError;
+                }
+                throw limited;
+              }
+              if (ctx) {
+                delete ctx.status;
+                ctx.error = '';
+                ctx.ttfb_ms = null;
+                ctx.gen_ms = 0;
+                ctx.write_ms = 0;
+                ctx.think_ms = 0;
+                ctx.idle_ms = 0;
+                ctx.tps = 0;
+                ctx.tps_e2e = 0;
+                ctx.tps_legacy = 0;
+              }
+              pending = [];
+              pendingBytes = 0;
+              continue;
+            }
+            failed.release(false, limited);
+            if (ctx) { ctx.status = 429; ctx.error = limited.message; }
+            if (convKey) CONV_ROUTING.delete(convKey);
+            throw limited;
+          }
+          // 400 类上游错误（上下文超限等）换号重试没有意义，直接抛给客户端
+          if (error.retryable === false || error.kind === 'error') {
+            if (ctx && error.status) { ctx.status = error.status; ctx.error = error.message; }
+            throw error;
+          }
           const conflict = error.code === 'UPSTREAM_MESSAGE_CONFLICT';
           if (conflict) conflictRetries++;
           const isTransportOrStall = error.code === 'UPSTREAM_TRANSPORT_INTERRUPTED' ||
@@ -387,25 +490,47 @@ export function attachStreamRecovery(run, body, model, signal, req, ctx, deps = 
             error.code === 'UPSTREAM_ERROR_EVENT' ||
             error.kind === 'transient' ||
             /stopped making progress|stalled|transport interrupted|fetch failed|timeout|upstream reported an error/i.test(error.message || '');
-          if (committed || retries >= 3 || conflictRetries > 1 || signal?.aborted || (!conflict && !isTransportOrStall)) throw error;
+          if (committed || current.confirmRecovery || retries >= 3 || conflictRetries > 1 || signal?.aborted || error.kind === 'client_gone' ||
+              (!conflict && !isTransportOrStall) || !beginRetry(retryBudget)) throw error;
           const failed = current;
           failed.release(false, error.message, 'neutral');
           retries++;
           try {
             console.log(`[stream] pre-output failure (${error.message || error.code}) on ${failed.account.label} -> 自动故障转移至备选账号 (第${retries}次)`);
-            const others = pool ? pool.eligible(Date.now(), new Set([failed.account.id])) : [];
-            const exclude = (others.length > 0 && !conflict) ? [failed.account.id] : [];
-            current = await runCompletionFn.call(engine, body, model, signal, req, ctx, exclude, false, {
+            const nextExcluded = new Set(failedIds);
+            if (failed.account?.id && !conflict) nextExcluded.add(failed.account.id);
+            const others = pool ? pool.eligible(Date.now(), nextExcluded) : [];
+            if (others.length > 0 && !conflict && failed.account?.id) failedIds.add(failed.account.id);
+            current = await runCompletionFn.call(engine, body, model, signal, req, ctx, [...failedIds], false, {
               ...deps,
               pool,
               engine,
+              retryBudget,
+              convKey,
             });
+            if (current?.triedIds) for (const id of current.triedIds) failedIds.add(id);
           } catch (retryError) {
             console.warn(`[stream] pre-output recovery unavailable: kind=${retryError?.kind || 'unknown'} status=${retryError?.status || 0}`);
+            if (signal?.aborted) throw clientGoneError();
+            if (retryError?.status === 429 || retryError?.kind === 'client_gone' || retryError?.kind === 'error') {
+              if (ctx && retryError.status === 429) ctx.status = 429;
+              throw retryError;
+            }
             throw error;
           }
-          delete ctx.status;
-          ctx.error = '';
+          // 重试是全新一次尝试：清掉上一次失败尝试残留的计时字段，否则 ttfb_ms 的 == null 守卫会沿用旧值
+          if (ctx) {
+            delete ctx.status;
+            ctx.error = '';
+            ctx.ttfb_ms = null;
+            ctx.gen_ms = 0;
+            ctx.write_ms = 0;
+            ctx.think_ms = 0;
+            ctx.idle_ms = 0;
+            ctx.tps = 0;
+            ctx.tps_e2e = 0;
+            ctx.tps_legacy = 0;
+          }
           pending = [];
           pendingBytes = 0;
         }
@@ -427,6 +552,11 @@ export async function runCompletion(body, model, signal, req, ctx, excludedAccou
   const tz = deps.tz || engine.tz || process.env.TZ || 'Asia/Shanghai';
 
   if (!pool) throw new Error('AccountPool is required for runCompletion');
+  if (signal?.aborted) throw clientGoneError();
+  const backoff = upstreamBackoffFor(pool);
+  const retryBudget = deps.retryBudget || makeRetryBudget(pool);
+  const waitMs = Number(pool.data?.waitTimeoutMs ?? pool.opts?.waitTimeoutMs ?? 30_000);
+  const admissionDeadline = Date.now() + waitMs;
 
   const session = getConversationKey(body, req);
   const convKey = session && `${req?.keyScope}:${session}`;
@@ -441,42 +571,43 @@ export async function runCompletion(body, model, signal, req, ctx, excludedAccou
   let lastErr = null;
   let failovers = 0;
   let queueWaits = 0;
-  const queueStart = Date.now();
-  const queueBudget = +(process.env.ACCOUNT_QUEUE_BUDGET_MS || 30000);
+  let inplaceTransientWaits = 0;
 
   for (;;) {
     if (signal?.aborted) throw clientGoneError();
-
-    const nowMs = Date.now();
-    const candidates = pool.accounts().filter(a =>
-      a.enabled && a.sessionKey && a.org && !tried.has(a.id));
-    const readyNow = candidates.filter(a =>
-      nowMs >= (a.cooldownUntil || 0) && !(a.exhaustedUntil > nowMs));
-    const soon = candidates.filter(a =>
-      !readyNow.includes(a) && (a.cooldownUntil || 0) - nowMs <= queueBudget);
-
-    const configuredMaxFail = +(pool?.data?.maxFailover ?? pool.opts.maxFailover ?? 3);
-    const dynamicMaxFail = Math.max(configuredMaxFail, Math.min(20, Math.max(8, candidates.length)));
-    if (failovers >= dynamicMaxFail && !readyNow.length) break;
-
-    if (!readyNow.length && !soon.length) break;
-
+    if (!retryAllowed(retryBudget)) break;
+    const deadline = Math.min(admissionDeadline, retryBudget.deadline);
     const targetPref = (preferredId && !tried.has(preferredId)) ? preferredId : null;
-    const acct = await acquireAccount(pool, tried, signal, targetPref);
-    if (!acct) {
-      if (signal?.aborted) throw clientGoneError();
-      break;
-    }
-
-    if (ctx) {
-      ctx.attempts = (ctx.attempts || 0) + 1;
-      Object.assign(ctx, {
-        account_id: acct.id, account_label: acct.label, input_tokens: 0,
-        conv_id: '', parent_uuid: '', reused_upstream: false,
-      });
-    }
-
+    let probe, acct;
     try {
+      probe = await backoff.waitForAdmission(signal, deadline);
+      const canWaitUntil = Math.min(Date.now() + retryBudget.windowMs, deadline);
+      if (!pool.accounts().some(a => a.enabled && !a.sessionInvalid && a.sessionKey && a.org && !tried.has(a.id) &&
+          Math.max(a.cooldownUntil || 0, a.exhaustedUntil || 0) <= canWaitUntil)) break;
+      acct = await acquireAccount(pool, tried, signal, targetPref, retryBudget.deadline, () => backoff.check(probe), deadline);
+    } catch (error) {
+      if (signal?.aborted) throw clientGoneError();
+      throw error;
+    } finally {
+      if (!acct) backoff.abandon(probe);
+    }
+    if (!acct) break;
+
+    const sessionKey = acct.sessionKey;
+    const admit = () => {
+      if (signal?.aborted) throw clientGoneError();
+      probe = backoff.admit(probe);
+    };
+    try {
+      admit();
+      retryBudget.attempts++;
+      if (ctx) {
+        ctx.attempts = (ctx.attempts || 0) + 1;
+        Object.assign(ctx, {
+          account_id: acct.id, account_label: acct.label, input_tokens: 0,
+          conv_id: '', parent_uuid: '', reused_upstream: false,
+        });
+      }
       if (convKey) {
         CONV_ROUTING.set(convKey, { accountId: acct.id, at: Date.now() });
       }
@@ -517,6 +648,7 @@ export async function runCompletion(body, model, signal, req, ctx, excludedAccou
         };
         if (ctx) ctx.reused_upstream = true;
       } else {
+        admit();
         conv = await createConversation(acct, 'proxy', signal);
       }
       if (ctx) {
@@ -524,22 +656,47 @@ export async function runCompletion(body, model, signal, req, ctx, excludedAccou
         ctx.input_tokens = inputTokens;
       }
 
+      admit();
       const stream = await callCompletion(acct, conv, reqBody, signal);
       let released = false;
-      const release = (ok = true, why = '', kind = 'transient') => {
+      const release = (ok = true, why = '', kind = 'transient', opts = {}) => {
         if (released) return;
         released = true;
+        if (!ok && why?.status === 429 && why.code !== 'UPSTREAM_RATE_BACKOFF') {
+          if (opts.accountOnly) {
+            const now = Date.now();
+            const resetsAt = why.resetsAt > now && why.resetsAt <= 8.64e15 ? why.resetsAt : undefined;
+            why.resetsAt = resetsAt;
+            const cooldown = pool.fail(acct, why.kind, why.message, {
+              resetsAt, reason: why.reason, retryAfterUntil: why.upstreamRetryAt,
+            });
+            why.retryAt = now + cooldown;
+          } else {
+            recordUpstreamRateLimit(pool, backoff, acct, why);
+          }
+          backoff.abandon(probe);
+        } else {
+          if (ok && !signal?.aborted) backoff.recovered(probe);
+          else backoff.abandon(probe);
+          releaseAccount(ok, why, kind);
+        }
+        if (req?.apiKey && keys && req.apiKey !== legacyKeyObj) {
+          keys.noteTokens(req.apiKey, (ctx?.input_tokens || 0) + (ctx?.output_tokens || 0));
+        }
+      };
+      const releaseAccount = (ok, why, kind) => {
         if (ok && !signal?.aborted) turn?.save(conv);
         if (signal?.aborted) { pool.release(acct, false); }
         else if (ok) pool.release(acct, true);
         else if (kind === 'neutral') pool.release(acct, false);
+        // 客户端断连不是上游故障：只释放占用，不计失败、不触发冷却
+        else if (why?.kind === 'client_gone' || why === 'client disconnected' || why === 'client aborted') pool.release(acct, false);
+        // 上下文超限等 400 类错误是请求本身的问题，不是账号故障：释放占用但不冷却
+        else if (/^upstream reported an error: \[(invalid_request_error|permission_error|authentication_error|billing_error|not_found_error)\]/.test(String(why))) pool.release(acct, false);
         else pool.fail(acct, kind, why || 'stream failed');
         if (!ok && ctx) {
-          ctx.status = 502;
+          if (ctx.status == null) ctx.status = /^upstream reported an error: \[(invalid_request_error|permission_error|authentication_error|billing_error|not_found_error)\]/.test(String(why)) ? 400 : 502;
           ctx.error = why;
-        }
-        if (req?.apiKey && keys && req.apiKey !== legacyKeyObj) {
-          keys.noteTokens(req.apiKey, (ctx?.input_tokens || 0) + (ctx?.output_tokens || 0));
         }
       };
       if (failovers > 0 || queueWaits > 0) {
@@ -549,13 +706,68 @@ export async function runCompletion(body, model, signal, req, ctx, excludedAccou
         if (typeof pool.addTokens === 'function') pool.addTokens(acct, ctx.input_tokens, 0);
         else if (typeof pool.noteTokens === 'function') pool.noteTokens(acct, ctx.input_tokens, 0);
       }
-      const run = { stream, upBody: reqBody, account: acct, release, ctx };
-      const streamDeps = { pool, runCompletion: engine?.runCompletion ? engine.runCompletion.bind(engine) : runCompletion, engine };
+      const run = {
+        stream, upBody: reqBody, account: acct, release, ctx,
+        isProbe: Boolean(probe), triedIds: new Set(tried),
+      };
+      if (probe) run.confirmRecovery = () => {
+        backoff.recovered(probe);
+        run.confirmRecovery = null;
+      };
+      const streamDeps = {
+        ...deps,
+        pool,
+        runCompletion: engine?.runCompletion ? engine.runCompletion.bind(engine) : runCompletion,
+        engine,
+        retryBudget,
+        excludedAccounts: [...tried],
+        convKey,
+      };
       return withRecovery ? attachStreamRecovery.call(engine, run, body, model, signal, req, ctx, streamDeps) : run;
     } catch (e) {
+      if (e?.status === 429 && e.code !== 'UPSTREAM_RATE_BACKOFF') {
+        lastErr = e;
+        const now = Date.now();
+        const resetsAt = e.resetsAt > now && e.resetsAt <= 8.64e15 ? e.resetsAt : undefined;
+        const isGeneric429 = e.kind !== 'concurrency' && !resetsAt;
+        const hasBackup = pool.eligible(now, new Set([...tried, acct.id])).length > 0;
+        // 通用 429 在仍有健康备选账号且非恢复探针时，仅冷却当前账号并换号重试，绝不锁死全池；
+        // 仅当无备选账号、恢复探针撞限流、或重试预算耗尽时才触发全局 UpstreamBackoff。
+        if (failoverOn429() && (!isGeneric429 || (!probe && hasBackup)) && !signal?.aborted && beginRetry(retryBudget)) {
+          if (isGeneric429) {
+            e.resetsAt = resetsAt;
+            const cooldown = pool.fail(acct, e.kind, e.message, { retryAfterUntil: e.upstreamRetryAt });
+            e.retryAt = now + cooldown;
+          } else {
+            recordUpstreamRateLimit(pool, backoff, acct, e);
+          }
+          backoff.abandon(probe);
+          tried.add(acct.id);
+          failovers++;
+          if (convKey) {
+            CONV_ROUTING.delete(convKey);
+            if (preferredId === acct.id) preferredId = null;
+          }
+          await retryDelay(300, retryBudget);
+          continue;
+        }
+        recordUpstreamRateLimit(pool, backoff, acct, e);
+        backoff.abandon(probe);
+        if (convKey) {
+          CONV_ROUTING.delete(convKey);
+          if (preferredId === acct.id) preferredId = null;
+        }
+        if (signal?.aborted) throw clientGoneError();
+        throw e;
+      }
+      backoff.abandon(probe);
       if (e?.name === 'AbortError' || signal?.aborted) {
         pool.release(acct, false);
         throw clientGoneError();
+      }
+      if (e?.code === 'UPSTREAM_RATE_BACKOFF') {
+        pool.release(acct, false);
+        throw e;
       }
       lastErr = e;
       const kind = e.kind || 'error';
@@ -564,38 +776,28 @@ export async function runCompletion(body, model, signal, req, ctx, excludedAccou
         console.warn(`[pool] ${acct.label} socket reset (${e.message}) -> neutral release (不触发账号冷却), 换号或重试`);
         pool.release(acct, false);
       } else {
-        const cool = pool.fail(acct, kind, e.message, { resetsAt: e.resetsAt, reason: e.reason });
+        const cool = pool.fail(acct, kind, e.message, { resetsAt: e.resetsAt, reason: e.reason, sessionKey });
         console.warn(`[pool] ${acct.label} ${kind} -> cooldown ${Math.round(cool / 1000)}s: ${String(e.message).slice(0, 160)}`);
       }
-      if (!e.retryable) break;
-      if (kind === 'concurrency' || kind === 'transient') {
-        if (Date.now() - queueStart >= queueBudget) break;
+      if (probe || !e.retryable || !beginRetry(retryBudget)) break;
+      if (kind === 'transient') {
         queueWaits++;
-        if (kind === 'concurrency') {
-          const others = pool.eligible(Date.now(), tried).filter(a => a.id !== acct.id);
-          if (others.length) {
-            tried.add(acct.id);
-            console.log(`[pool] ${acct.label} concurrency-429 -> 立即切换其他可用备选账号(剩${others.length}个)`);
-            await sleep(50);
-            continue;
-          }
-          const backoff = Math.min(5000, 1500 * queueWaits);
-          console.log(`[pool] ${acct.label} concurrency-429 -> 无备胎原地等待 ${Math.round(backoff / 1000)}s (waits=${queueWaits})`);
-          await sleep(backoff);
+        const others = pool.eligible(Date.now(), tried).filter(a => a.id !== acct.id);
+        if (others.length) {
+          tried.add(acct.id);
+          console.log(`[pool] ${acct.label} transient(${e.message}) -> 立即切换其他可用备选账号(剩${others.length}个)`);
+          await retryDelay(50, retryBudget);
           continue;
         }
-        if (kind === 'transient') {
-          const others = pool.eligible(Date.now(), tried).filter(a => a.id !== acct.id);
-          if (others.length) {
-            tried.add(acct.id);
-            console.log(`[pool] ${acct.label} transient(${e.message}) -> 立即切换其他可用备选账号(剩${others.length}个)`);
-            await sleep(50);
-            continue;
-          }
-          if (queueWaits >= 3) break;
-          await sleep(Math.min(5000, 500 * queueWaits));
+        inplaceTransientWaits++;
+        if (inplaceTransientWaits > 3) {
+          tried.add(acct.id);
+          failovers++;
+          console.log(`[pool] ${acct.label} transient(${e.message}) -> 原地等待已达 ${inplaceTransientWaits - 1} 次上限，跳过该账号`);
           continue;
         }
+        await retryDelay(Math.min(5000, 500 * queueWaits), retryBudget);
+        continue;
       }
       tried.add(acct.id);
       failovers++;
@@ -603,10 +805,7 @@ export async function runCompletion(body, model, signal, req, ctx, excludedAccou
         CONV_ROUTING.delete(convKey);
         preferredId = null;
       }
-      const maxFail = +(pool?.data?.maxFailover ?? pool.opts.maxFailover ?? 3);
-      if (failovers <= maxFail) {
-        await sleep(kind === 'rate_limit' && !e.resetsAt ? 1000 : 300);
-      }
+      await retryDelay(300, retryBudget);
     }
   }
   if (signal?.aborted) throw clientGoneError();
@@ -662,11 +861,11 @@ export class CompletionEngine {
   }
 
   prepareContext(body) {
-    return prepareContext(body, this.pool);
+    return prepareContext(body, this?.pool);
   }
 
   buildUpstreamBody(body, model) {
-    return buildUpstreamBody(body, model, { pool: this.pool, tz: this.tz });
+    return buildUpstreamBody(body, model, { pool: this?.pool, tz: this?.tz });
   }
 
   normalizeSse(stream, acct, ctx, options = {}) {
@@ -701,8 +900,9 @@ export class CompletionEngine {
     });
   }
 
-  runCompletion(body, model, signal, req, ctx, excludedAccounts = [], withRecovery = true) {
+  runCompletion(body, model, signal, req, ctx, excludedAccounts = [], withRecovery = true, { retryBudget } = {}) {
     return runCompletion.call(this, body, model, signal, req, ctx, excludedAccounts, withRecovery, {
+      retryBudget,
       pool: this.pool,
       usage: this.usage,
       keys: this.keys,

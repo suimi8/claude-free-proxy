@@ -7,11 +7,12 @@ import { parseVersion, REPO_URL } from './github-releases.mjs';
 // The bundle is data until its origin, digest, schema and filenames have been checked.
 export const RUNTIME = Object.freeze([
   'package.json', 'package-lock.json', 'web/webui.html', 'web/version-panel.css', 'web/version-panel.js',
-  ...['accounts','cf-verify','config','context-optimizer','network-optimizer','openai-proxy','child-http','init-admin',
+  ...['accounts','cf-verify','config','context-optimizer','network-optimizer','openai-proxy','init-admin',
     'operation-log','quota-probe','usage-log','kyc','paths','public-http','upstream-events','doctor',
     'github-releases','update-package','update-service','serve',
     'prompt-renderer','pseudo-tools','http-auth','image-uploader','conversation-router','stream-metrics',
-    'external-tools','responses-api','chat-protocol','claude-web-client','gateway-routes','completion-engine','crypto-vault'].map(n => `src/${n}.mjs`),
+    'external-tools','responses-api','chat-protocol','claude-web-client','gateway-routes','completion-engine','crypto-vault',
+    'hosted-tools','mcp-tools','skills','tool-loop','rate-limit','upstream-backoff'].map(n => `src/${n}.mjs`),
 ]);
 export const hash = data => createHash('sha256').update(data).digest('hex');
 const canonical = text => text.replace(/\r\n/g, '\n');
@@ -93,8 +94,8 @@ export async function stageUpdate({ bytes, tag, currentRoot, installRoot, update
   const pkg = JSON.parse(files['package.json']);
   if (pkg.name !== 'claude-desktop-proxy' || pkg.version !== version) throw Error('更新包项目或版本不匹配');
   const old = JSON.parse(await fs.readFile(path.join(currentRoot,'release-integrity.json'),'utf8'));
-  if (dependencies(await fs.readFile(path.join(currentRoot,'package-lock.json'),'utf8')) !== dependencies(files['package-lock.json'])) throw Error('新版运行依赖已变化，请用完整发布包升级');
-  if (fp(files['src/serve.mjs']) !== fp(await fs.readFile(path.join(installRoot,'src/serve.mjs'),'utf8'))) throw Error('新版运行启动器已变化，请用完整发布包升级');
+  if (dependencies(await fs.readFile(path.join(currentRoot,'package-lock.json'),'utf8')) !== dependencies(files['package-lock.json'])) throw Object.assign(Error('新版运行依赖已变化，请用完整发布包升级'),{code:'DEPS_CHANGED'});
+  if (fp(files['src/serve.mjs']) !== fp(await fs.readFile(path.join(installRoot,'src/serve.mjs'),'utf8'))) throw Object.assign(Error('新版运行启动器已变化，请用完整发布包升级'),{code:'LAUNCHER_CHANGED'});
   await fs.mkdir(updatesDir,{recursive:true,mode:0o700});
   if (!(await fs.lstat(updatesDir)).isDirectory()) throw Error('更新数据目录无效');
   const id = randomUUID(), dir = path.join(updatesDir,id);

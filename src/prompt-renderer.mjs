@@ -9,8 +9,11 @@
  *   4. renderPrompt(body, opts)：将多轮消息、系统提示、工具说明统一渲染为上游结构化 prompt
  *   5. pickEffort(body, pool)：思考档位映射 (low/medium/high/xhigh/max)
  *   6. pruneToolText(text, maxChars)：单段工具文本智能折叠
- *   7. countTokens(s), estimateInputTokens(...)：中英双口径 Token 估算
+ *   7. countTokens(s), estimateInputTokens(...)：中英双口径 Token 估算（复用 stream-metrics）
  */
+import { countTokens, estimateInputTokens } from './stream-metrics.mjs';
+
+export { countTokens, estimateInputTokens };
 
 export const PRUNE_ENABLED = process.env.PRUNE_CONTEXT !== 'off';
 export const PRUNE_MAX_TOOL_CHARS = +(process.env.PRUNE_MAX_TOOL_CHARS || 8000);
@@ -42,20 +45,26 @@ export function cleanTerminalNoise(text) {
 }
 
 /**
- * 修复缺陷 3：对消息与工具文本中的对话标记进行安全转义，
- * 在左括号后插入零宽空格 \u200B，防止用户或第三方工具返回内容伪造角色边界与系统指令。
+ * 修复缺陷 3：对消息与工具文本中的对话标记及 XML 伪工具标签进行安全转义，
+ * 插入零宽空格 \u200B，防止用户或第三方工具返回内容伪造角色边界、系统指令与工具调用。
  *   [SYSTEM] -> [\u200BSYSTEM]
  *   [USER] -> [\u200BUSER]
  *   [ASSISTANT] -> [\u200BASSISTANT]
  *   [TOOL_CALL] -> [\u200BTOOL_CALL]
  *   [TOOL_RESULT] -> [\u200BTOOL_RESULT]
+ *   <function_calls> -> <\u200Bfunction_calls>
+ *   </function_calls> -> </\u200Bfunction_calls>
+ *   <function_call> -> <\u200Bfunction_call>
+ *   <invoke> -> <\u200Binvoke>
  *
  * @param {string} text
  * @returns {string}
  */
 export function escapePromptMarkers(text) {
   if (!text || typeof text !== 'string') return text;
-  return text.replace(/\[(SYSTEM|USER|ASSISTANT|TOOL_CALL|TOOL_RESULT)/gi, '[\u200B$1');
+  return text
+    .replace(/\[(SYSTEM|USER|ASSISTANT|TOOL_CALL|TOOL_RESULT)/gi, '[\u200B$1')
+    .replace(/<(\/?)(function_calls|function_call|invoke)\b/gi, '<$1\u200B$2');
 }
 
 /**
@@ -101,6 +110,94 @@ export function pruneToolText(text, maxChars = PRUNE_MAX_TOOL_CHARS) {
   return `${head}\n\n[...反代智能瘦身: 中间省略 ${omitted} 字符 (历史工具输出已折叠，不影响当前任务)...]\n\n${tail}`;
 }
 
+const HOSTED_TOOL_TYPES = new Set([
+  'web_search', 'web_search_preview', 'web_search_preview_2025_03_11',
+  'local_shell', 'image_generation', 'computer_use', 'computer_use_preview',
+  'tool_search', 'mcp', 'file_search', 'code_interpreter',
+]);
+
+const WEB_SANDBOX_TOOL_NAMES = [
+  'str_replace', 'create_file', 'view', 'bash_tool',
+  'present_files', 'repl', 'str_replace_based_edit_tool',
+];
+
+function extractDeclaredToolNames(body) {
+  const rawTools = Array.isArray(body?.tools) && body.tools.length > 0
+    ? body.tools
+    : (Array.isArray(body?.functions) ? body.functions : []);
+  const names = [];
+  const seen = new Set();
+  for (const t of rawTools) {
+    if (!t || typeof t !== 'object') continue;
+    if (typeof t.type === 'string' && HOSTED_TOOL_TYPES.has(t.type)) continue;
+    const f = (t.function && typeof t.function === 'object') ? t.function : t;
+    const rawName = String(f.name || t.name || '').trim().slice(0, 64);
+    if (!rawName || seen.has(rawName)) continue;
+    seen.add(rawName);
+    names.push(rawName);
+  }
+  return names;
+}
+
+function buildToolCallingInstruction(body) {
+  const declaredNames = extractDeclaredToolNames(body);
+  const declaredLower = new Set(declaredNames.map((n) => n.toLowerCase()));
+  const findDeclared = (candidates) => {
+    for (const cand of candidates) {
+      const target = cand.toLowerCase();
+      const hit = declaredNames.find((n) => n.toLowerCase() === target);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const absentSandbox = WEB_SANDBOX_TOOL_NAMES
+    .filter((n) => !declaredLower.has(n))
+    .map((n) => `"${n}"`);
+  absentSandbox.push('"/mnt/skills"');
+
+  const hints = [];
+  if (!declaredLower.has('str_replace')) {
+    const editTool = findDeclared(['Edit', 'edit_file', 'edit', 'replace_in_file', 'file_edit', 'apply_patch']);
+    if (editTool) hints.push(`use "${editTool}" instead of "str_replace"`);
+  }
+  if (!declaredLower.has('view')) {
+    const readTool = findDeclared(['Read', 'read_file', 'file_read', 'read', 'exec_command', 'shell_command']);
+    if (readTool) hints.push(`use "${readTool}" instead of "view"`);
+  }
+  if (!declaredLower.has('create_file')) {
+    const writeTool = findDeclared(['Write', 'write_file', 'write_to_file', 'file_write', 'write', 'apply_patch']);
+    if (writeTool) hints.push(`use "${writeTool}" instead of "create_file"`);
+  }
+  if (!declaredLower.has('bash_tool')) {
+    const shellTool = findDeclared(['Bash', 'bash', 'PowerShell', 'shell', 'run_command', 'exec_command', 'shell_command']);
+    if (shellTool) hints.push(`use "${shellTool}" instead of "bash_tool"`);
+  }
+
+  const isCodexShell = (declaredLower.has('exec_command') || declaredLower.has('shell_command')) && !declaredLower.has('read');
+  const codexGuard = isCodexShell
+    ? ' Use declared tools (such as exec_command / apply_patch) to read files, edit files, or run commands; NEVER call "view" or use "view_image" to read text/code files.'
+    : '';
+  const rule4Tail = (hints.length
+    ? ` Instead, use the declared tools (e.g., ${hints.join('; ')}).`
+    : ' Answer or execute directly using available declared tools.') + codexGuard;
+
+  let rule5 = '5. All tools are declared in the tools list; call them directly by their full names, including MCP tools such as mcp__<service>__<tool>.';
+  if (declaredNames.length > 0) {
+    const shown = declaredNames.slice(0, 50);
+    const more = declaredNames.length > 50 ? `, ... (+${declaredNames.length - 50} more)` : '';
+    rule5 = `5. Call declared tools directly by their exact full names (including MCP tools such as mcp__<service>__<tool>). Declared tools: ${shown.join(', ')}${more}.`;
+  }
+
+  return (
+    '[TOOL CALLING INSTRUCTION]\n' +
+    '1. You are equipped with real tools via native tool_use. Invoke only the tools explicitly declared in the tools list.\n' +
+    '2. The tags "[TOOL_CALL ...]" and "[TOOL_RESULT ...]" in previous messages are historical conversation transcription markers only.\n' +
+    '3. CRITICAL: When calling tools, you MUST invoke native tool calls (tool_use). NEVER output literal "[TOOL_CALL ...]", "<function_calls>", or "<invoke>" text in your response content.\n' +
+    `4. Internal web/container sandbox tools (${absentSandbox.join(', ')}) do NOT exist in this session and MUST NEVER be called.${rule4Tail}\n` +
+    rule5
+  );
+}
+
 /**
  * 将多轮 messages 历史渲染成一段结构化 prompt 文本。
  * 用户和工具输入自动经过 cleanTerminalNoise 与 escapePromptMarkers 处理。
@@ -113,7 +210,13 @@ export function renderPrompt(body, opts = {}) {
   const parts = [];
   const systems = [];
   if (typeof body.system === 'string') systems.push(body.system);
-  else if (Array.isArray(body.system)) systems.push(...body.system.map(s => (typeof s === 'string' ? s : s.text)));
+  else if (Array.isArray(body.system)) {
+    // OpenAI 允许 {type:'text', text:'...'} 与字符串混排；跳过 null 与缺 text 的异常块
+    for (const s of body.system) {
+      const t = typeof s === 'string' ? s : s?.text;
+      if (t != null) systems.push(t);
+    }
+  }
 
   const msgs = body.messages || [];
 
@@ -170,13 +273,7 @@ export function renderPrompt(body, opts = {}) {
   const hasTools = (Array.isArray(body?.tools) && body.tools.length > 0) ||
                    (Array.isArray(body?.functions) && body.functions.length > 0);
   if (hasTools) {
-    systems.push(
-      '[TOOL CALLING INSTRUCTION]\n' +
-      '1. You are equipped with real tools via native tool_use. Invoke only the tools explicitly declared in the tools list.\n' +
-      '2. The tags "[TOOL_CALL ...]" and "[TOOL_RESULT ...]" in previous messages are historical conversation transcription markers only.\n' +
-      '3. CRITICAL: When calling tools, you MUST invoke native tool calls (tool_use). NEVER output literal "[TOOL_CALL ...]", "<function_calls>", or "<invoke>" text in your response content.\n' +
-      '4. Internal sandbox tools such as "view", "repl", or "/mnt/skills" do NOT exist. Answer or execute directly using available tools.'
-    );
+    systems.push(buildToolCallingInstruction(body));
   }
 
   let prompt = '';
@@ -202,6 +299,8 @@ export function pickEffort(body, pool = null) {
     ? poolDefault
     : DEFAULT_EFFORT;
   if (!body || typeof body !== 'object') return curDef;
+  const th = body.thinking;
+  if (th && typeof th === 'object' && th.type === 'disabled') return null;
   const norm = v => (typeof v === 'string' && EFFORTS.includes(v.toLowerCase())) ? v.toLowerCase() : null;
   const direct = norm(body.effort);
   if (direct) return direct;
@@ -210,44 +309,11 @@ export function pickEffort(body, pool = null) {
   if (re === 'minimal') return 'low';
   const mapped = norm(re);
   if (mapped) return mapped;
-  const th = body.thinking;
   if (th && typeof th === 'object') {
-    if (th.type === 'disabled') return null;
     if (th.type === 'enabled') {
       const b = +th.budget_tokens || 0;
       return b >= 10000 ? 'max' : b >= 4096 ? 'xhigh' : 'high';
     }
   }
   return curDef;
-}
-
-/**
- * 中英文 Token 估算：汉字 1 字 1 token，其余字符约 4 字符 1 token
- * @param {string} s
- * @returns {number}
- */
-export function countTokens(s) {
-  if (!s) return 0;
-  const str = String(s);
-  let cjk = 0, other = 0;
-  for (const ch of str) {
-    const cp = ch.codePointAt(0);
-    if ((cp >= 0x3000 && cp <= 0x303f) ||
-        (cp >= 0x3040 && cp <= 0x30ff) ||
-        (cp >= 0x3400 && cp <= 0x4dbf) ||
-        (cp >= 0x4e00 && cp <= 0x9fff) ||
-        (cp >= 0xf900 && cp <= 0xfaff)) {
-      cjk++;
-    } else other++;
-  }
-  return Math.ceil(cjk + other / 4);
-}
-
-/**
- * 估算逻辑输入 Token 总量
- * @param {{ prompt: string, tools?: any }} param0
- * @returns {number}
- */
-export function estimateInputTokens({ prompt, tools }) {
-  return Math.max(1, countTokens(prompt) + (tools ? countTokens(JSON.stringify(tools)) : 0));
 }

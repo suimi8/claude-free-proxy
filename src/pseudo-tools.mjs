@@ -10,19 +10,29 @@
  */
 import { randomUUID } from 'node:crypto';
 
+const XML_NAMED_ENTITIES = {
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  amp: '&',
+};
+
 /**
- * 还原常见 XML 转义实体
+ * 还原常见 XML 转义实体及十进制/十六进制数字字符引用
  * @param {string} str
  * @returns {string}
  */
 export function unescapeXml(str) {
   if (!str || typeof str !== 'string') return str;
-  return str
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, '&');
+  return str.replace(/&(?:#(\d+)|#[xX]([0-9a-fA-F]+)|(lt|gt|quot|apos|amp));/g, (match, dec, hex, named) => {
+    if (named) return XML_NAMED_ENTITIES[named];
+    const cp = dec !== undefined ? Number.parseInt(dec, 10) : Number.parseInt(hex, 16);
+    if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+      return match;
+    }
+    return String.fromCodePoint(cp);
+  });
 }
 
 /**
@@ -43,14 +53,102 @@ export function unescapeArg(val) {
 }
 
 /**
+ * 扫描 Markdown 代码围栏（```...```）区间，返回 [startOffset, endOffset] 数组
+ * @param {string} text
+ * @param {{ includeUnclosed?: boolean }} [options]
+ * @returns {Array<[number, number]>}
+ */
+function getCodeFenceRanges(text, { includeUnclosed = true } = {}) {
+  const ranges = [];
+  if (!text || !text.includes('```')) return ranges;
+
+  let openFence = null;
+  let pos = 0;
+  const len = text.length;
+
+  while (pos <= len) {
+    const nlIdx = text.indexOf('\n', pos);
+    const lineEnd = nlIdx === -1 ? len : nlIdx;
+    const rawLine = text.slice(pos, lineEnd).replace(/\r$/, '');
+    const nextPos = nlIdx === -1 ? len + 1 : nlIdx + 1;
+
+    if (!openFence) {
+      const openMatch = /^[ \t]*(`{3,})(.*)$/.exec(rawLine);
+      if (openMatch) {
+        const ticks = openMatch[1];
+        const rest = openMatch[2];
+        const closeSameLine = new RegExp('`{' + ticks.length + ',}').exec(rest);
+        if (closeSameLine) {
+          const openStart = pos + openMatch[0].indexOf(ticks);
+          const closeEnd = openStart + ticks.length + closeSameLine.index + closeSameLine[0].length;
+          ranges.push([openStart, closeEnd]);
+        } else if (!rest.includes('`')) {
+          openFence = { start: pos, len: ticks.length };
+        }
+      } else if (rawLine.includes('```')) {
+        const inlineFenceRe = /(`{3,})[^\r\n]*?\1/g;
+        let fm;
+        while ((fm = inlineFenceRe.exec(rawLine)) !== null) {
+          ranges.push([pos + fm.index, pos + fm.index + fm[0].length]);
+        }
+      }
+    } else {
+      const closeMatch = new RegExp('^[ \\t]*`{' + openFence.len + ',}[ \\t]*$').exec(rawLine);
+      if (closeMatch) {
+        ranges.push([openFence.start, Math.min(nextPos, len)]);
+        openFence = null;
+      }
+    }
+
+    if (nlIdx === -1) break;
+    pos = nextPos;
+  }
+
+  if (openFence && includeUnclosed) {
+    ranges.push([openFence.start, len]);
+  }
+  return ranges;
+}
+
+function isOffsetInRanges(offset, ranges) {
+  for (const [start, end] of ranges) {
+    if (offset >= start && offset < end) return true;
+  }
+  return false;
+}
+
+/**
+ * 判断指定字符偏移是否位于 Markdown 代码围栏内部
+ * @param {string} text
+ * @param {number} offset
+ * @returns {boolean}
+ */
+export function isInsideCodeFence(text, offset) {
+  if (!text || typeof text !== 'string' || offset < 0) return false;
+  return isOffsetInRanges(offset, getCodeFenceRanges(text, { includeUnclosed: true }));
+}
+
+/**
  * 快速探测文本中是否包含伪工具调用的触发标记，用于流式输出时暂停吐字并进入缓冲模式
+ * 自动忽略完整闭合的 Markdown 代码围栏内部示例
  * @param {string} text
  * @returns {number} 首次出现的索引，未匹配返回 -1
  */
 export function findToolCallTrigger(text) {
   if (!text || typeof text !== 'string') return -1;
-  const match = /(?:\[TOOL_CALL|<function_calls|<(?:invoke|function_call|function)\b)/i.exec(text);
-  return match ? match.index : -1;
+  const triggerRe = /(?:\[TOOL_CALL|<function_calls|<(?:invoke|function_call|function)\b)/gi;
+  const fenceRanges = getCodeFenceRanges(text, { includeUnclosed: false });
+  if (fenceRanges.length === 0) {
+    const match = triggerRe.exec(text);
+    return match ? match.index : -1;
+  }
+  let match;
+  while ((match = triggerRe.exec(text)) !== null) {
+    if (!isOffsetInRanges(match.index, fenceRanges)) {
+      return match.index;
+    }
+  }
+  return -1;
 }
 
 /**
@@ -59,17 +157,21 @@ export function findToolCallTrigger(text) {
  * 本函数将其自动解析、提取并从正文中剥离，转换为 OpenAI 标准的 tool_calls 列表。
  *
  * @param {string} fullText - 待解析的完整响应文本
- * @param {string[]|Set<string>|null} [declaredToolNames=null] - 可选声明工具白名单列表
+ * @param {string[]|Set<string>|null} [declaredToolNames=null] - 声明工具白名单。
+ *   null/undefined：调用方未提供工具声明信息，不过滤（兼容旧行为）；
+ *   []（空数组）：请求未声明任何工具，正文中的伪工具标记全部拦截并原样保留为正文。
  * @returns {{ cleanText: string, toolCalls: Array<{ id: string, type: 'function', function: { name: string, arguments: string } }> }}
  */
 export function extractPseudoToolCalls(fullText, declaredToolNames = null) {
   if (!fullText || typeof fullText !== 'string') return { cleanText: fullText || '', toolCalls: [] };
 
-  const allowedSet = declaredToolNames
+  const allowedSet = declaredToolNames != null
     ? (declaredToolNames instanceof Set ? declaredToolNames : new Set(Array.isArray(declaredToolNames) ? declaredToolNames : [declaredToolNames]))
     : null;
 
-  const isAllowed = name => !allowedSet || allowedSet.size === 0 || allowedSet.has(name);
+  // 白名单存在（哪怕为空）即严格过滤：不在名单内的一律不转换，文本保留为正文
+  const isAllowed = name => !allowedSet || allowedSet.has(name);
+  const fenceRanges = getCodeFenceRanges(fullText, { includeUnclosed: true });
 
   const toolCalls = [];
   let firstCallIdx = fullText.length;
@@ -80,13 +182,19 @@ export function extractPseudoToolCalls(fullText, declaredToolNames = null) {
   const invokeMatches = [];
   let m;
   while ((m = xmlInvokeStartRegex.exec(fullText)) !== null) {
+    if (isOffsetInRanges(m.index, fenceRanges)) continue;
     const attrs = m[1];
     const nameMatch = /\bname=["']?([a-zA-Z0-9_\-\.]+)["']?/i.exec(attrs);
     if (!nameMatch) continue;
     const toolName = nameMatch[1];
-    if (!isAllowed(toolName)) continue;
+    if (!isAllowed(toolName)) {
+      // 被拦截的调用不转换；仅登记为边界，避免其 <parameter> 混入前一个合法调用的参数
+      invokeMatches.push({ allowed: false, startIndex: m.index, bodyStart: m.index + m[0].length });
+      continue;
+    }
     const idMatch = /\bid=["']?([a-zA-Z0-9_\-\.]+)["']?/i.exec(attrs);
     invokeMatches.push({
+      allowed: true,
       name: toolName,
       id: idMatch ? idMatch[1] : undefined,
       startIndex: m.index,
@@ -96,6 +204,7 @@ export function extractPseudoToolCalls(fullText, declaredToolNames = null) {
 
   for (let i = 0; i < invokeMatches.length; i++) {
     const cur = invokeMatches[i];
+    if (!cur.allowed) continue;
     const nextStart = (i + 1 < invokeMatches.length) ? invokeMatches[i + 1].startIndex : fullText.length;
     let slice = fullText.slice(cur.bodyStart, nextStart);
 
@@ -131,7 +240,7 @@ export function extractPseudoToolCalls(fullText, declaredToolNames = null) {
     const fcTag = '<function_calls>';
     const fcIdx = fullText.lastIndexOf(fcTag, startIdx);
     let effectiveStart = startIdx;
-    if (fcIdx !== -1 && fullText.slice(fcIdx + fcTag.length, startIdx).trim() === '') {
+    if (fcIdx !== -1 && !isOffsetInRanges(fcIdx, fenceRanges) && fullText.slice(fcIdx + fcTag.length, startIdx).trim() === '') {
       effectiveStart = fcIdx;
     }
     if (effectiveStart < firstCallIdx) firstCallIdx = effectiveStart;
@@ -152,6 +261,7 @@ export function extractPseudoToolCalls(fullText, declaredToolNames = null) {
     let match;
     const matches = [];
     while ((match = markerRegex.exec(fullText)) !== null) {
+      if (isOffsetInRanges(match.index, fenceRanges)) continue;
       const toolName = match[1];
       if (!isAllowed(toolName)) continue;
       matches.push({

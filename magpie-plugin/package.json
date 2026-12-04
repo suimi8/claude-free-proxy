@@ -1,0 +1,48 @@
+{
+  "name": "magpie-claude-free-web",
+  "version": "1.0.0",
+  "description": "magpie provider plugin: Claude Desktop free web sessions (claude.ai) as models for every agent",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/suimi8/claude-free-proxy.git",
+    "directory": "magpie-plugin"
+  },
+  "files": [
+    "index.mjs",
+    "src",
+    "tools",
+    "LICENSE",
+    "README.md"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "magpie",
+    "claude"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "name": "Claude Free Web",
+    "summary": {
+      "en": "Claude Desktop free web sessions (claude.ai) as magpie models: paste a sessionKey per account, full tool calling, MCP/skills hosted tools, image upload and 5h/7d usage windows.",
+      "zh": "把 Claude Desktop 免费网页会话（claude.ai）变成 magpie 的模型：每个账号粘贴一个 sessionKey，完整工具调用、代理侧 MCP/skills 托管工具、图片上传与 5h/7d 用量窗口。"
+    },
+    "icon": "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%23d97757'/><path d='M32 14l4.5 13.5L50 32l-13.5 4.5L32 50l-4.5-13.5L14 32l13.5-4.5z' fill='white'/></svg>",
+    "maxConcurrency": 2
+  },
+  "scripts": {
+    "test": "node test/check.mjs",
+    "import-accounts": "node tools/import-accounts.mjs",
+    "cf-verify": "node tools/cf-verify.mjs",
+    "kyc-check": "node tools/kyc-check.mjs",
+    "sync-check": "node tools/sync-check.mjs"
+  }
+}

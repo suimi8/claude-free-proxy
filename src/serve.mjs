@@ -19,6 +19,8 @@ export async function supervise({root=installRoot, env=process.env, onReady=()=>
   let state = await jsonFile(pointer).catch(e=>{if(e.code !== 'ENOENT')throw e;return {active:null,previous:null};});
   rootFor(state.active);rootFor(state.previous);
   let live, stopping = false, switching = false;
+  const CRASH_LIMIT = 5, CRASH_WINDOW_MS = 10 * 60 * 1000;
+  let crashTimes = [];
   const writePointer = async next => {
     const temp = path.join(updates,randomUUID()+'.tmp');
     try {await fs.writeFile(temp,JSON.stringify(next),{flag:'wx',mode:0o600});await fs.rename(temp,pointer);state=next;}
@@ -26,8 +28,18 @@ export async function supervise({root=installRoot, env=process.env, onReady=()=>
   };
   function launch(id,result='') {
     const dir = rootFor(id), token = randomUUID();
+    const childEnv = {
+      ...env,
+      CACHE_MODE: env.CACHE_MODE ?? process.env.CACHE_MODE ?? 'stats',
+      ACCOUNT_QUEUE_BUDGET_MS: env.ACCOUNT_QUEUE_BUDGET_MS ?? process.env.ACCOUNT_QUEUE_BUDGET_MS ?? '30000',
+      UPSTREAM_MAX_RPS: env.UPSTREAM_MAX_RPS ?? process.env.UPSTREAM_MAX_RPS ?? '2',
+      GATEWAY_INSTALL_ROOT: root,
+      GATEWAY_UPDATES_DIR: updates,
+      GATEWAY_INSTANCE: token,
+      GATEWAY_UPDATE_RESULT: result,
+    };
     const child = fork(path.join(dir,'src','openai-proxy.mjs'),[],{cwd:root,stdio:['ignore','inherit','inherit','ipc'],windowsHide:true,execArgv:[],
-      env:{...env,GATEWAY_INSTALL_ROOT:root,GATEWAY_UPDATES_DIR:updates,GATEWAY_INSTANCE:token,GATEWAY_UPDATE_RESULT:result}});
+      env:childEnv});
     const exited = once(child,'exit');
     let accept,reject;
     const ready = new Promise((ok,fail)=>{accept=ok;reject=fail;});
@@ -50,17 +62,41 @@ export async function supervise({root=installRoot, env=process.env, onReady=()=>
         void activate(item,msg).catch(e=>{console.error('[update]',e.message);process.exitCode=1;}).finally(()=>{switching=false;});
       }
     });
-    exited.then(([code])=>{
+    exited.then(async ([code])=>{
       reject(Error(`网关进程退出 (${code ?? 'signal'})`));
-      if(!item.expectedExit && !switching && !stopping && item.version) process.exitCode=code ?? 1;
+      if(item.expectedExit || switching || stopping || !item.version) return;
+      const now = Date.now();
+      crashTimes = crashTimes.filter(t => now - t < CRASH_WINDOW_MS);
+      crashTimes.push(now);
+      if(crashTimes.length > CRASH_LIMIT) {
+        console.error('[gateway] 子进程 10 分钟内崩溃超过 5 次，停止自动重启');
+        process.exitCode = code ?? 1;
+        return;
+      }
+      const delay = Math.min(16_000, 1000 * 2 ** (crashTimes.length - 1));
+      console.error(`[gateway] 子进程意外退出 (${code ?? 'signal'})，${delay}ms 后自动重启（第 ${crashTimes.length}/${CRASH_LIMIT} 次）`);
+      await new Promise(r => setTimeout(r, delay));
+      if(stopping || live !== item) return;
+      try { const restarted = await start(item.id, '崩溃后自动重启'); onReady(restarted.version); }
+      catch(e) { console.error('[gateway] 自动重启失败:', e.message); process.exitCode = code ?? 1; }
     },reject);
     ready.then(()=>clearTimeout(timeout),()=>clearTimeout(timeout));
     return item;
   }
   async function halt(item) {
     item.expectedExit=true;
-    if(item.child.exitCode==null && item.child.signalCode==null)item.child.kill();
-    await item.exited.catch(()=>{});
+    if(item.child.exitCode==null && item.child.signalCode==null) {
+      item.child.kill();
+      const forceKill = setTimeout(() => {
+        if (item.child.exitCode == null && item.child.signalCode == null) {
+          try { item.child.kill('SIGKILL'); } catch {}
+        }
+      }, 4000);
+      forceKill.unref?.();
+      await item.exited.catch(()=>{}).finally(() => clearTimeout(forceKill));
+    } else {
+      await item.exited.catch(()=>{});
+    }
   }
   async function start(id,result) {
     const item=launch(id,result);
@@ -90,6 +126,13 @@ export async function supervise({root=installRoot, env=process.env, onReady=()=>
   }
   const stop=()=>{stopping=true;if(live)void halt(live);};
   process.once('SIGINT',stop);process.once('SIGTERM',stop);
+  // 清理上次更新交接中断时遗留的孤儿槽位（active / previous 之外的 UUID 目录）
+  try {
+    for (const name of await fs.readdir(updates)) {
+      if (!slotName(name) || name === state.active || name === state.previous) continue;
+      await removeSlot(updates, name).catch(() => {});
+    }
+  } catch (e) { if (e.code !== 'ENOENT') console.warn('[gateway] 槽位清理失败:', e.code || e.message); }
   // A newer installation on disk takes precedence over an older downloaded slot.
   let selected = state.active;
   if (selected) {

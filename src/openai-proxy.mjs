@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { AccountPool, discoverOrg, DEFAULT_UA, DEFAULT_BASE } from './accounts.mjs';
 import { createConfigStore, publicSettings } from './config.mjs';
+import { createHostedToolkit } from './hosted-tools.mjs';
 import { ROOT, DATA, dataFile } from './paths.mjs';
 import { probeQuota } from './quota-probe.mjs';
 import { checkKyc } from './kyc.mjs';
@@ -25,6 +26,13 @@ import * as externalTools from './external-tools.mjs';
 import * as responseAdapter from './responses-api.mjs';
 import * as chatProtocol from './chat-protocol.mjs';
 import * as claudeWebClient from './claude-web-client.mjs';
+import {
+  resetSharedDispatcher,
+  setSharedProxyConfig,
+  applySharedProxyConfig,
+  resolveProxyDetails,
+} from './network-optimizer.mjs';
+import { upstreamBackoffFile, upstreamBackoffFor } from './upstream-backoff.mjs';
 
 // 向后兼容模块导出
 export { extractPseudoToolCalls, findToolCallTrigger, unescapeXml, unescapeArg } from './pseudo-tools.mjs';
@@ -63,6 +71,7 @@ const CONFIG_FILE = dataFile('config.json', process.env.CONFIG_FILE);
 
 const KEYS = createConfigStore(CONFIG_FILE);
 KEYS.load();
+setSharedProxyConfig(KEYS.settings()?.upstreamProxy);
 const _srv = KEYS.serverConfig();
 const PORT = +(process.env.PORT || _srv.port || 8787), HOST = process.env.HOST || _srv.host || '127.0.0.1';
 const isLanExposed = HOST !== '127.0.0.1' && HOST !== 'localhost' && HOST !== '::1';
@@ -97,8 +106,22 @@ function authenticate(req, management = false) {
 }
 
 const POOL = new AccountPool(ACCOUNTS_FILE, { strategy: process.env.ACCOUNT_STRATEGY || '' });
+upstreamBackoffFor(POOL, upstreamBackoffFile(ACCOUNTS_FILE, PORT));
 const USAGE = createUsageLog({ dir: process.env.USAGE_DIR || path.join(DATA, 'usage') });
+
+// 代理侧托管工具（MCP / load_skill / tool_search），配置见 config.json 的 settings.tools
+const HOSTED_TOOLS = createHostedToolkit({
+  settings: (() => {
+    try { return { tools: JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'))?.settings?.tools || {} }; } catch { return { tools: {} }; }
+  })(),
+});
 const KYC_CACHE = new Map();
+
+// 启动后预热托管工具枚举（stdio MCP 冷启动较慢，避免首个请求被拖住）
+if (HOSTED_TOOLS.enabled) {
+  const warmTimer = setTimeout(() => { HOSTED_TOOLS.declarations().catch(() => {}); }, 2500);
+  if (typeof warmTimer.unref === 'function') warmTimer.unref();
+}
 
 const CFVERIFY = createCfVerifyManager({
   webUrl: () => (UP.web_base || 'https://claude.ai') + '/',
@@ -147,6 +170,7 @@ export const serverContext = createServerContext({
     accounts: { pool: POOL, maskAccount, parseImportLines, accountTokenStats, discoverOrg, checkKyc, probeQuota },
     pool: POOL, kyc: { cache: KYC_CACHE, checkKyc, discoverOrg },
     logs: { USAGE, logOperation, queryOperations, getOperationStats, clearOperations },
+    hosted: HOSTED_TOOLS,
     updates: { ...updates, status: () => updates.status(), check: () => updates.check(), install: () => updates.install(), versionAsset, withVersionPanel },
     tools: { searchDuckDuckGo: externalTools.searchDuckDuckGo, fetchWebContent: externalTools.fetchWebContent, decodeHtmlEntities: externalTools.decodeHtmlEntities },
     verify: { cfVerify: CFVERIFY, cfStormActive: claudeWebClient.cfStormActive, clearChallengeEvents: claudeWebClient.clearChallengeEvents, openClaudeWebBrowser },
@@ -165,7 +189,7 @@ export const server = http.createServer((req, res) => {
   if (!release) {
     res.setHeader('Retry-After', '2');
     res.writeHead(503, { 'content-type': 'application/json; charset=utf-8' });
-    return res.end(JSON.stringify({ error: { message: '网关正在切换版本，请稍后重试' } }));
+    return res.end(JSON.stringify({ error: { type: 'proxy_error', message: '网关正在切换版本，请稍后重试' } }));
   }
   let handled = false, delivered = false;
   const complete = () => { delivered = true; if (handled) release(); };
@@ -186,15 +210,66 @@ setInterval(() => {
   POOL.restoreExhausted();
 }, 2000).unref();
 
-const isMain = process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1]);
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  const selfPath = path.resolve(fileURLToPath(import.meta.url));
+  const argPath = path.resolve(process.argv[1]);
+  return process.platform === 'win32'
+    ? selfPath.toLowerCase() === argPath.toLowerCase()
+    : selfPath === argPath;
+})();
 if (isMain) {
-  setInterval(() => { if (KEYS.reloadIfChanged()) console.log(`[config] config.json reloaded: keys=${KEYS.keyCount()}`); }, 3000).unref();
+  // 兜底：未捕获的 rejection / 异常必须让 supervisor 识别为崩溃并自动重启（serve.mjs 有指数退避重启）
+  process.on('unhandledRejection', e => { console.error('[fatal] unhandledRejection', e); process.exit(1); });
+  process.on('uncaughtException', e => { console.error('[fatal] uncaughtException', e); process.exit(1); });
+  let lastProxyJson = JSON.stringify(KEYS.settings()?.upstreamProxy || null);
+  setInterval(() => {
+    if (KEYS.reloadIfChanged()) {
+      console.log(`[config] config.json reloaded: keys=${KEYS.keyCount()}`);
+      const nextProxyJson = JSON.stringify(KEYS.settings()?.upstreamProxy || null);
+      if (nextProxyJson !== lastProxyJson) {
+        lastProxyJson = nextProxyJson;
+        void applySharedProxyConfig(KEYS.settings()?.upstreamProxy).then(cfg => {
+          const info = resolveProxyDetails({ refreshSystemProxy: true });
+          console.log(`[openai-proxy] outbound proxy reloaded (${cfg.mode}): ${info.label}`);
+        });
+      }
+    }
+  }, 3000).unref();
+
+  let shuttingDown = false;
+  const flushAndCloseResources = () => {
+    try { updates.close(); } catch (e) { console.warn('[exit] 关闭更新检查器失败:', e?.message || e); }
+    try { HOSTED_TOOLS.close?.(); } catch (e) { console.warn('[exit] 关闭托管工具失败:', e?.message || e); }
+    try { POOL.flushSave(); } catch (e) { console.warn('[exit] 保存账号池失败:', e?.message || e); }
+    try { responseAdapter.saveResponsesCache?.(); } catch (e) { console.warn('[exit] 保存响应缓存失败:', e?.message || e); }
+    try { void resetSharedDispatcher(); } catch (e) { console.warn('[exit] 关闭连接池失败:', e?.message || e); }
+  };
+  const gracefulShutdown = (reason) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[exit] 收到 ${reason}，正在优雅退出...`);
+    const forceTimer = setTimeout(() => process.exit(0), 3000);
+    forceTimer.unref?.();
+    flushAndCloseResources();
+    server.close(() => process.exit(0));
+    server.closeIdleConnections?.();
+  };
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+
   if (process.send) {
     process.on('message', msg => {
-      if (msg?.type === 'drain') updates.drain(() => { updates.close(); server.close(() => process.exit(0)); server.closeIdleConnections(); });
+      if (msg?.type === 'drain') updates.drain(() => gracefulShutdown('drain'));
       if (msg?.type === 'refused') updates.refuse();
     });
-    process.on('disconnect', () => process.exit(0));
+    process.on('disconnect', () => {
+      if (!shuttingDown) {
+        shuttingDown = true;
+        flushAndCloseResources();
+        process.exit(0);
+      }
+    });
   }
   server.listen(PORT, HOST, () => {
     updates.start();
@@ -206,5 +281,11 @@ if (isMain) {
       for (const ip of nets) console.warn(`[openai-proxy]   http://${ip}:${PORT}/v1`);
     }
     console.log(`[openai-proxy] pool strategy=${st.strategy} accounts=${st.total} enabled=${st.enabled} eligible=${st.eligible_now}`);
+    const proxyInfo = resolveProxyDetails({ refreshSystemProxy: true });
+    console.log(`[openai-proxy] outbound proxy: ${proxyInfo.label}`);
+    if (proxyInfo.bypass_warning) {
+      console.warn(`[hint] 检测到系统代理绕过列表仅含 127.* 而缺少精确 127.0.0.1（且未设 NO_PROXY）；`
+        + `如 Codex CLI 访问 http://127.0.0.1:${server.address().port} 报 502，可将客户端设为 http://localhost:${server.address().port}/v1 或配置系统环境变量 NO_PROXY=127.0.0.1,localhost,::1（不影响本网关走系统代理）`);
+    }
   });
 }

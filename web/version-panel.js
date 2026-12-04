@@ -13,14 +13,22 @@ function escapeHtml(str) {
 
 function formatInline(str) {
   if (!str) return '';
-  // 识别行内代码 `code`
-  str = str.replace(/`([^`]+)`/g, (_, code) => `<code class="release-inline-code">${escapeHtml(code)}</code>`);
+  // Release Notes 来自外部仓库，先整体转义，再做有限的 markdown 内联替换。
+  // 这样 <script>、onerror、属性值里的引号都无法逃逸成可执行 HTML。
+  str = escapeHtml(str);
+  // 识别行内代码 `code`（文本已转义，不再重复转义）
+  str = str.replace(/`([^`]+)`/g, (_, code) => `<code class="release-inline-code">${code}</code>`);
   // 粗体 **text**
   str = str.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   // 斜体 *text*
   str = str.replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, '<em>$1</em>');
-  // 链接 [text](url)
-  str = str.replace(/\[([^\]]+)\]\((https?:\/\/[^\s\)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1 ↗</a>');
+  // 链接 [text](url)：只接受 http(s)，URL 经 new URL 解析后再转义进属性
+  str = str.replace(/\[([^\]]+)\]\((https?:\/\/[^\s\)]+)\)/g, (_, text, url) => {
+    let parsed;
+    try { parsed = new URL(url.replace(/&amp;/g, '&')); } catch { return text; }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return text;
+    return `<a href="${escapeHtml(parsed.href)}" target="_blank" rel="noopener noreferrer">${text} ↗</a>`;
+  });
   return str;
 }
 
@@ -216,11 +224,16 @@ function mount(bar) {
 
     const phase = {downloading:'正在下载并校验更新包…',staging:'正在校验文件完整性并解压…',prepared:'更新已准备好，正在平滑交接服务…',
       draining: s.active > 0 ? `在途请求持续响应中（${s.active} 个），完成后平滑切入新版…` : '在途请求已就绪，正在无缝切入新版本…'};
-    field('status').textContent = phase[s.phase] || s.detail || s.error || (s.available ?
-      (!s.managed ? '请通过启动器启动网关以安装更新。' : !s.verifiedAsset ? '此版本提供手动下载。' : '可安装新版本。更新过程服务不中断，在途请求零影响。') : s.latest ? '当前已是最新正式版。' : '');
-    field('install').hidden = !(s.available && s.managed && s.verifiedAsset);
-    field('install').disabled = active(s) || action || !!s.error;
-    field('check').disabled = active(s) || action;
+    const needsFullUpgrade = s.needsFullUpgrade === true;
+    const noKey = !hasAdminKey();
+    field('status').textContent = needsFullUpgrade
+      ? '此更新变更了启动器或依赖，需下载完整发布包手动升级。'
+      : phase[s.phase] || s.detail || s.error || (noKey ? '请先登录管理台以检查或安装更新。' : s.available ?
+        (!s.managed ? '请通过启动器启动网关以安装更新。' : !s.verifiedAsset ? '此版本提供手动下载。' : '可安装新版本。更新过程服务不中断，在途请求零影响。') : s.latest ? '当前已是最新正式版。' : '');
+    field('status').style.color = needsFullUpgrade ? '#a32d2d' : '';
+    field('install').hidden = !(s.available && s.managed && s.verifiedAsset) || needsFullUpgrade;
+    field('install').disabled = active(s) || action || !!s.error || needsFullUpgrade || noKey;
+    field('check').disabled = active(s) || action || noKey;
   }
   function schedule(ms) {
     clearTimeout(timer);
@@ -241,6 +254,19 @@ function mount(bar) {
       schedule(waiting ? 500 : panel.open ? 6000 : boot ? 3500 : 15 * 60_000);
     }
   }
+  function hasAdminKey() {
+    try { return !!sessionStorage.getItem('gateway_admin'); } catch { return false; }
+  }
+  async function api(path, opts = {}) {
+    let key = '';
+    try { key = sessionStorage.getItem('gateway_admin') || ''; } catch {}
+    if (!key) throw new Error('请先登录管理台后再检查或安装更新');
+    const r = await fetch(path, { ...opts, headers: { ...(opts.headers || {}), authorization: 'Bearer ' + key } });
+    let body = null;
+    try { body = await r.json(); } catch {}
+    if (!r.ok) throw new Error(body?.error?.message || ('HTTP ' + r.status));
+    return body;
+  }
   async function command(name) {
     if (action) return;
     action = true;
@@ -248,8 +274,8 @@ function mount(bar) {
     field('check').disabled = field('install').disabled = true;
     field('status').textContent = name === 'check' ? '正在检查 GitHub…' : '正在准备更新…';
     try {
-      // Use the console's existing admin-key handling. Credentials stay on this origin.
-      const s = await window.api('/v1/version/'+name,{method:'POST'});
+      // 自己读取 sessionStorage 里的管理 Key，不再依赖 webui.html 暴露的 window.api 全局。
+      const s = await api('/v1/version/'+name,{method:'POST'});
       action = false;
       render(s);
     } catch (e) {

@@ -8,6 +8,7 @@
  *   4. safeCompareKey(a, b)：时间恒定比较 API Key，消除计时侧信道攻击 (Timing Attack)
  */
 import { timingSafeEqual, createHash } from 'node:crypto';
+import { isIPv6 } from 'node:net';
 
 /**
  * 是否启用反向代理信任 (TRUST_PROXY=1 / true / yes)
@@ -35,6 +36,7 @@ export function isLoopbackIp(ip) {
 /**
  * 提取请求的真实客户端 IP。
  * 仅在 trustProxy 显式启用时才读取 X-Forwarded-For 或 X-Real-IP 标头，杜绝未经验证的 IP 伪造。
+ * X-Forwarded-For 取最后一跳（最右侧，由直连本服务的代理写入）；最左侧由客户端自报可伪造。
  * @param {object} req - HTTP 请求对象
  * @param {boolean} [trustProxy=isTrustProxyEnabled()] - 是否信任代理头
  * @returns {string} 客户端 IP 字符串
@@ -44,8 +46,11 @@ export function getReqIp(req, trustProxy = isTrustProxyEnabled()) {
   if (trustProxy) {
     const forwarded = req?.headers?.['x-forwarded-for'];
     if (typeof forwarded === 'string' && forwarded.trim()) {
-      const firstIp = forwarded.split(',')[0].trim().replace(/^::ffff:/i, '');
-      if (firstIp) return firstIp;
+    // 取最后一跳：X-Forwarded-For 由各层代理依次追加，最右侧是距本服务最近的一跳（即直连代理看到的客户端）；
+    // 最左侧由客户端自报、可任意伪造，不能作为来源 IP
+    const parts = forwarded.split(',').map(s => s.trim().replace(/^::ffff:/i, '')).filter(Boolean);
+    const lastIp = parts.length ? parts[parts.length - 1] : '';
+    if (lastIp) return lastIp;
     }
     const realIp = req?.headers?.['x-real-ip'];
     if (typeof realIp === 'string' && realIp.trim()) {
@@ -83,32 +88,79 @@ export function isLoopbackReq(req, trustProxy = isTrustProxyEnabled()) {
 }
 
 /**
- * 校验 Host 标头是否匹配允许的主机名，防止 DNS Rebinding 攻击
+ * 解析并校验 Host 标头或白名单条目，正确剥离端口而不破坏 IPv6 字面量 `[::1]:8787`
+ * @param {string} value
+ * @param {{ allowBareIpv6?: boolean }} [opts]
+ * @returns {{ host: string, port: string } | null}
+ */
+function parseHostHeader(value, { allowBareIpv6 = false } = {}) {
+  if (typeof value !== 'string') return null;
+  const s = value.trim().toLowerCase();
+  if (!s || /[\x00-\x20\x7f/\\?#@;,<>"'`]/.test(s)) return null;
+
+  if (allowBareIpv6 && isIPv6(s)) {
+    try {
+      return { host: new URL(`http://[${s}]`).hostname, port: '' };
+    } catch {
+      return null;
+    }
+  }
+
+  if (s.startsWith('[')) {
+    const m = /^\[([^\]]+)\](?::(\d+))?$/.exec(s);
+    if (!m || !isIPv6(m[1])) return null;
+    if (m[2] !== undefined) {
+      const p = Number(m[2]);
+      if (!Number.isInteger(p) || p < 1 || p > 65535) return null;
+    }
+    try {
+      return { host: new URL(`http://[${m[1]}]`).hostname, port: m[2] || '' };
+    } catch {
+      return null;
+    }
+  }
+
+  const m = /^([^:[\]]+)(?::(\d+))?$/.exec(s);
+  if (!m) return null;
+  if (m[2] !== undefined) {
+    const p = Number(m[2]);
+    if (!Number.isInteger(p) || p < 1 || p > 65535) return null;
+  }
+  try {
+    const u = new URL(`http://${m[1]}`);
+    if (u.pathname !== '/' || u.search || u.hash || u.username || u.password || !u.hostname) return null;
+    return { host: u.hostname, port: m[2] || '' };
+  } catch {
+    return null;
+  }
+}
+
+function hostMatchesTarget(parsedReq, rawTarget) {
+  const target = parseHostHeader(String(rawTarget ?? ''), { allowBareIpv6: true });
+  if (!target) return false;
+  if (target.port) return parsedReq.host === target.host && parsedReq.port === target.port;
+  return parsedReq.host === target.host;
+}
+
+/**
+ * 校验 Host 标头格式是否合法，并在指定 allowedHost 时验证白名单以防 DNS Rebinding 攻击
  * @param {object} req - HTTP 请求对象
  * @param {string|string[]|Set<string>} [allowedHost] - 允许的主机名或主机列表
  * @returns {boolean}
  */
 export function validateHost(req, allowedHost) {
   if (!req || !req.headers) return false;
-  const hostHeader = req.headers.host || '';
-  if (!hostHeader) return false;
-
-  const rawHost = hostHeader.trim().toLowerCase();
-  const hostWithoutPort = rawHost.split(':')[0];
+  const parsed = parseHostHeader(req.headers.host);
+  if (!parsed) return false;
 
   if (!allowedHost) return true;
 
   if (Array.isArray(allowedHost) || allowedHost instanceof Set) {
-    const list = Array.from(allowedHost).map(h => String(h).trim().toLowerCase());
-    return list.some(target => {
-      const targetWithoutPort = target.split(':')[0];
-      return rawHost === target || hostWithoutPort === targetWithoutPort;
-    });
+    const list = Array.from(allowedHost);
+    return list.some(target => hostMatchesTarget(parsed, target));
   }
 
-  const target = String(allowedHost).trim().toLowerCase();
-  const targetWithoutPort = target.split(':')[0];
-  return rawHost === target || hostWithoutPort === targetWithoutPort;
+  return hostMatchesTarget(parsed, allowedHost);
 }
 
 /**

@@ -1,6 +1,14 @@
 // @ts-check
+// MANUAL ONLY — not matched by `npm test`.
+// This script launches a real browser window against claude.ai, plants a
+// sessionKey cookie, polls for cf_clearance, and sweeps stale temp profiles.
+// Run it explicitly:  CF_VERIFY_MANUAL=1 node tests/manual/cf_verify.mjs
+if (process.env.CF_VERIFY_MANUAL !== '1') {
+  console.error('Refusing to run: set CF_VERIFY_MANUAL=1 to launch the real-browser cf-verify check.');
+  process.exit(2);
+}
 import assert from 'node:assert';
-import { createCfVerifyManager, findBrowser, openClaudeWebBrowser, sweepStaleProfiles } from '../src/cf-verify.mjs';
+import { createCfVerifyManager, findBrowser, openClaudeWebBrowser, sweepStaleProfiles } from '../../src/cf-verify.mjs';
 
 console.log('=== 测试 cf-verify 模块与接口 ===');
 

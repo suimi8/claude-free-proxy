@@ -4,7 +4,6 @@ set -eu
 umask 077
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$DIR"
-export DESKTOP_SYNC=0
 mode="${1:-}"
 case "$mode" in
   ''|lan|pack) exec node start.mjs "$@" ;;
@@ -27,8 +26,8 @@ stop_managed() {
   pid=$(cat "$pidfile")
   [[ "$pid" =~ ^[1-9][0-9]*$ ]] || { echo '无效的 PID 文件' >&2; return 1; }
   if ! kill -0 "$pid" 2>/dev/null; then rm -f -- "$pidfile"; return 0; fi
-  args=$(ps -ww -p "$pid" -o args=) || return 1
-  if [[ "$args" != "node $DIR/src/openai-proxy.mjs" ]]; then echo 'PID 不属于本启动器，拒绝停止；请检查原启动窗口。' >&2; return 1; fi
+  args=$(ps -ww -p "$pid" -o args= | sed 's/[[:space:]]*$//') || return 1
+  if [[ "$args" != "node $DIR/src/serve.mjs" && "$args" != "node $DIR/src/openai-proxy.mjs" ]]; then echo 'PID 不属于本启动器，拒绝停止；请检查原启动窗口。' >&2; return 1; fi
   kill -TERM "$pid"
   for ((i=0;i<50;i++)); do
     if ! kill -0 "$pid" 2>/dev/null; then rm -f -- "$pidfile"; return 0; fi
@@ -42,7 +41,10 @@ if node src/doctor.mjs "$PORT" >/dev/null 2>&1; then
   echo "端口 $PORT 已有就绪网关；未更改现有进程。"; exit 0
 fi
 mkdir -p -- "$state"
-nohup node "$DIR/src/openai-proxy.mjs" >>"$log" 2>>"$state/proxy.err.log" &
+export CACHE_MODE="${CACHE_MODE:-stats}"
+export ACCOUNT_QUEUE_BUDGET_MS="${ACCOUNT_QUEUE_BUDGET_MS:-30000}"
+export UPSTREAM_MAX_RPS="${UPSTREAM_MAX_RPS:-2}"
+nohup node "$DIR/src/serve.mjs" >>"$log" 2>>"$state/proxy.err.log" &
 pid=$!
 for ((i=0;i<40;i++)); do
   if ! kill -0 "$pid" 2>/dev/null; then break; fi

@@ -591,7 +591,7 @@ test('upstream-events: 客户端提前断开连接准确识别为 client_gone (4
   assert.notEqual(thrown.code, 'UPSTREAM_TRANSPORT_INTERRUPTED', '绝不应误判为上游传输中断');
 });
 
-test('upstream-events: 工具调用已完整到达后遭遇断连 (transport interrupted) 优雅自愈封口', async () => {
+test('upstream-events: tool turn with a terminal delta survives loss of message_stop', async () => {
   const tools = [{
     name: 'read_file',
     input_schema: {
@@ -612,9 +612,10 @@ test('upstream-events: 工具调用已完整到达后遭遇断连 (transport int
         controller.enqueue(Buffer.from('data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_123","name":"read_file","input":{}}}\n\n'));
         controller.enqueue(Buffer.from('data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\\"path\\": \\"C:\\\\\\\\test.log\\"}"}}\n\n'));
         controller.enqueue(Buffer.from('data: {"type":"content_block_stop","index":1}\n\n'));
+        controller.enqueue(Buffer.from('data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}\n\n'));
         return;
       }
-      // 模拟上游在发送完完整工具块后，后续读取时抛出连接重置
+      // The terminal delta arrived; only message_stop is missing.
       controller.error(new Error('other side closed'));
     },
   });

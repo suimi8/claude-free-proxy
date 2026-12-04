@@ -21,6 +21,35 @@
 export const IMAGE_PLACEHOLDER = '[历史图片: 早期对话已接收并分析完毕]';
 
 /**
+ * 判断后续下一条交互消息（跳过 system/developer）是否为 tool/function 结果消息
+ * @param {Array} messages
+ * @param {number} idx
+ * @returns {boolean}
+ */
+function hasFollowingToolMessage(messages, idx) {
+  for (let j = idx + 1; j < messages.length; j++) {
+    const next = messages[j];
+    if (!next || typeof next !== 'object') continue;
+    if (next.role === 'system' || next.role === 'developer') continue;
+    return next.role === 'tool' || next.role === 'function';
+  }
+  return false;
+}
+
+/**
+ * 判断 assistant 消息是否构成一次工具调用轮次推进
+ * @param {object} m
+ * @param {number} idx
+ * @param {Array} messages
+ * @returns {boolean}
+ */
+function isAssistantToolStep(m, idx, messages) {
+  if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) return true;
+  if (Array.isArray(m.content) && m.content.some(b => b && b.type === 'tool_use')) return true;
+  return hasFollowingToolMessage(messages, idx);
+}
+
+/**
  * 计算 messages 列表中每条消息距离末尾的对话轮次（Turn Distance）。
  * 0 表示当前/最新轮次，1 表示倒数第二轮，以此类推。
  * 系统/开发者消息返回 Infinity。
@@ -54,6 +83,15 @@ export function computeTurnDistances(messages) {
         currentTurn++;
       }
       prevRole = 'user';
+      turns[i] = currentTurn;
+    } else if (role === 'assistant') {
+      if (currentTurn === -1) {
+        currentTurn = 0;
+      } else if (prevRole !== 'user' && isAssistantToolStep(m, i, messages)) {
+        // 连续 assistant -> tool 托管工具循环（中间无新 user 消息）也按轮推进，避免历史 toolResult turnDist 恒为 0
+        currentTurn++;
+      }
+      prevRole = 'assistant';
       turns[i] = currentTurn;
     } else {
       if (currentTurn === -1) {
@@ -129,8 +167,8 @@ export function pruneMessageImages(messages, keepRecentTurns = 2, maxImages = 3)
 
   const turnDistances = computeTurnDistances(messages);
 
-  // 1. 收集全部图片位置与轮次信息
-  const imageEntries = []; // { msgIndex, blockIndex, turnDist, block }
+  // 1. 收集全部图片位置与轮次信息（含 Anthropic tool_result 嵌套 content 中的图片）
+  const imageEntries = []; // { msgIndex, blockIndex, nestedIndex, turnDist, block }
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i];
     if (!m || typeof m !== 'object') continue;
@@ -140,13 +178,28 @@ export function pruneMessageImages(messages, keepRecentTurns = 2, maxImages = 3)
       for (let j = 0; j < m.content.length; j++) {
         const block = m.content[j];
         if (isImageBlock(block)) {
-          imageEntries.push({ msgIndex: i, blockIndex: j, turnDist: dist, block });
+          imageEntries.push({ msgIndex: i, blockIndex: j, nestedIndex: null, turnDist: dist, block });
+          continue;
+        }
+        if (block && typeof block === 'object' && block.type === 'tool_result') {
+          if (Array.isArray(block.content)) {
+            for (let k = 0; k < block.content.length; k++) {
+              const sub = block.content[k];
+              if (isImageBlock(sub)) {
+                imageEntries.push({ msgIndex: i, blockIndex: j, nestedIndex: k, turnDist: dist, block: sub });
+              }
+            }
+          } else if (typeof block.content === 'string' && block.content.startsWith('data:image/')) {
+            imageEntries.push({ msgIndex: i, blockIndex: j, nestedIndex: -1, turnDist: dist, block: block.content });
+          } else if (isImageBlock(block.content)) {
+            imageEntries.push({ msgIndex: i, blockIndex: j, nestedIndex: -2, turnDist: dist, block: block.content });
+          }
         }
       }
     } else if (typeof m.content === 'string' && m.content.startsWith('data:image/')) {
-      imageEntries.push({ msgIndex: i, blockIndex: -1, turnDist: dist, block: m.content });
+      imageEntries.push({ msgIndex: i, blockIndex: -1, nestedIndex: null, turnDist: dist, block: m.content });
     } else if (isImageBlock(m.content)) {
-      imageEntries.push({ msgIndex: i, blockIndex: -2, turnDist: dist, block: m.content });
+      imageEntries.push({ msgIndex: i, blockIndex: -2, nestedIndex: null, turnDist: dist, block: m.content });
     }
   }
 
@@ -176,20 +229,40 @@ export function pruneMessageImages(messages, keepRecentTurns = 2, maxImages = 3)
     const newMsg = { ...m };
     if (Array.isArray(m.content)) {
       newMsg.content = m.content.map((block, j) => {
-        const entry = msgImages.find(e => e.blockIndex === j);
-        if (!entry) return block;
-        if (keptSet.has(entry)) {
-          return block; // 保留真实图片内容
+        const directEntry = msgImages.find(e => e.blockIndex === j && e.nestedIndex === null);
+        if (directEntry) {
+          return keptSet.has(directEntry) ? block : createPrunedImageBlock(block);
         }
-        return createPrunedImageBlock(block); // 降级为占位符
+        const nestedEntries = msgImages.filter(e => e.blockIndex === j && e.nestedIndex !== null);
+        if (nestedEntries.length === 0) return block;
+
+        const newBlock = { ...block };
+        if (Array.isArray(block.content)) {
+          newBlock.content = block.content.map((sub, k) => {
+            const entry = nestedEntries.find(e => e.nestedIndex === k);
+            if (!entry) return sub;
+            return keptSet.has(entry) ? sub : createPrunedImageBlock(sub);
+          });
+        } else if (typeof block.content === 'string') {
+          const entry = nestedEntries.find(e => e.nestedIndex === -1);
+          if (entry && !keptSet.has(entry)) {
+            newBlock.content = IMAGE_PLACEHOLDER;
+          }
+        } else if (typeof block.content === 'object' && block.content !== null) {
+          const entry = nestedEntries.find(e => e.nestedIndex === -2);
+          if (entry && !keptSet.has(entry)) {
+            newBlock.content = createPrunedImageBlock(block.content);
+          }
+        }
+        return newBlock;
       });
     } else if (typeof m.content === 'string') {
-      const entry = msgImages.find(e => e.blockIndex === -1);
+      const entry = msgImages.find(e => e.blockIndex === -1 && e.nestedIndex === null);
       if (entry && !keptSet.has(entry)) {
         newMsg.content = IMAGE_PLACEHOLDER;
       }
     } else if (typeof m.content === 'object' && m.content !== null) {
-      const entry = msgImages.find(e => e.blockIndex === -2);
+      const entry = msgImages.find(e => e.blockIndex === -2 && e.nestedIndex === null);
       if (entry && !keptSet.has(entry)) {
         newMsg.content = createPrunedImageBlock(m.content);
       }
@@ -220,31 +293,107 @@ export function pruneLines(text, headLines = 15, tailLines = 15, maxChars = 2000
     const head = lines.slice(0, headLines);
     const tail = lines.slice(-tailLines);
     const omitted = lines.length - headLines - tailLines;
-    return [...head, `... [已省略中间 ${omitted} 行输出] ...`, ...tail].join('\n');
+    const folded = [...head, `... [已省略中间 ${omitted} 行输出] ...`, ...tail].join('\n');
+    if (folded.length < text.length && folded.length <= Math.max(maxChars * 2, text.length * 0.9)) {
+      return folded;
+    }
   }
 
   // 若行数 <= headLines + tailLines，但总字符长（如多行密集长输出，超出 maxChars）：
-  if (lines.length > 2) {
+  if (lines.length > 2 && lines.length <= headLines + tailLines) {
     const halfHead = Math.min(headLines, Math.floor((lines.length - 1) / 2));
     const halfTail = Math.min(tailLines, Math.floor((lines.length - 1) / 2));
     const omitted = lines.length - halfHead - halfTail;
     if (omitted > 0) {
       const head = lines.slice(0, halfHead);
       const tail = lines.slice(-halfTail);
-      return [...head, `... [已省略中间 ${omitted} 行输出] ...`, ...tail].join('\n');
+      const folded = [...head, `... [已省略中间 ${omitted} 行输出] ...`, ...tail].join('\n');
+      if (folded.length <= maxChars || (folded.length < text.length * 0.85)) {
+        return folded;
+      }
     }
   }
 
-  // 单行或极少行但超出 maxChars 字符的极端超长输出
-  const keepChars = Math.min(800, Math.floor(maxChars / 2));
+  // 单行或少数行仍远超 maxChars 的极端超长输出：按字符折半折叠
+  const keepChars = Math.min(800, Math.max(20, Math.floor(maxChars / 2)));
   if (text.length > keepChars * 2 + 100) {
     const head = text.slice(0, keepChars);
     const tail = text.slice(-keepChars);
     const omittedChars = text.length - keepChars * 2;
-    return `${head}\n... [已省略中间 ${omittedChars} 字符输出] ...\n${tail}`;
+    const folded = `${head}\n... [已省略中间 ${omittedChars} 字符输出] ...\n${tail}`;
+    return folded.length < text.length ? folded : text;
   }
 
   return text;
+}
+
+/**
+ * 按总序列化长度逐步截断数组（保留前若干项并附加省略提示）
+ * @param {Array} items
+ * @param {number} maxChars
+ * @param {number} [totalCount=items.length]
+ * @returns {Array}
+ */
+function shrinkArrayByLength(items, maxChars, totalCount = items.length) {
+  let serialized;
+  try {
+    serialized = JSON.stringify(items);
+  } catch {
+    return items;
+  }
+  if (!serialized || serialized.length <= maxChars || items.length <= 1) return items;
+
+  const kept = [];
+  let used = 2; // []
+  for (let i = 0; i < items.length; i++) {
+    const itemJson = JSON.stringify(items[i]) ?? 'null';
+    const addLen = itemJson.length + (kept.length > 0 ? 1 : 0);
+    if (kept.length > 0 && used + addLen + 70 > maxChars) {
+      const omitted = Math.max(1, totalCount - kept.length);
+      kept.push(`... [已省略其余 ${omitted} 项，原文共 ${serialized.length} 字符] ...`);
+      return kept;
+    }
+    kept.push(items[i]);
+    used += addLen;
+  }
+  return items;
+}
+
+/**
+ * 按总序列化长度逐步截断对象（保留前若干键并附加 _omitted 提示）
+ * @param {object} res
+ * @param {number} maxChars
+ * @param {number} [totalKeys]
+ * @returns {object}
+ */
+function shrinkObjectByLength(res, maxChars, totalKeys) {
+  let serialized;
+  try {
+    serialized = JSON.stringify(res);
+  } catch {
+    return res;
+  }
+  const entries = Object.entries(res).filter(([k]) => k !== '_omitted');
+  const originalKeyCount = totalKeys ?? entries.length;
+  if (!serialized || serialized.length <= maxChars || entries.length <= 1) return res;
+
+  const kept = {};
+  let used = 2; // {}
+  let keptCount = 0;
+  for (const [k, v] of entries) {
+    const valJson = JSON.stringify(v);
+    if (valJson === undefined) continue;
+    const addLen = JSON.stringify(k).length + 1 + valJson.length + (keptCount > 0 ? 1 : 0);
+    if (keptCount > 0 && used + addLen + 85 > maxChars) {
+      const omitted = Math.max(1, originalKeyCount - keptCount);
+      kept['_omitted'] = `... [已省略其余 ${omitted} 个键，原文共 ${serialized.length} 字符] ...`;
+      return kept;
+    }
+    kept[k] = v;
+    used += addLen;
+    keptCount++;
+  }
+  return res;
 }
 
 /**
@@ -255,46 +404,41 @@ export function pruneLines(text, headLines = 15, tailLines = 15, maxChars = 2000
  */
 function pruneJsonObject(obj, opts) {
   const { maxChars, headLines, tailLines } = opts;
+  if (typeof obj === 'string') {
+    return obj.length > maxChars ? pruneLines(obj, headLines, tailLines, maxChars) : obj;
+  }
   if (obj === null || typeof obj !== 'object') return obj;
 
   if (Array.isArray(obj)) {
+    let pruned;
     if (obj.length > headLines + tailLines) {
       const head = obj.slice(0, headLines).map(item => pruneJsonObject(item, opts));
       const tail = obj.slice(-tailLines).map(item => pruneJsonObject(item, opts));
       const omitted = obj.length - headLines - tailLines;
-      return [...head, `... [已省略中间 ${omitted} 行输出] ...`, ...tail];
+      pruned = [...head, `... [已省略中间 ${omitted} 行输出] ...`, ...tail];
+    } else {
+      pruned = obj.map(item => pruneJsonObject(item, opts));
     }
-    return obj.map(item => pruneJsonObject(item, opts));
+    return shrinkArrayByLength(pruned, maxChars, obj.length);
   }
 
   const entries = Object.entries(obj);
-  // 若对象键超长且整体需压缩
+  let res;
   if (entries.length > headLines + tailLines) {
     const head = entries.slice(0, headLines);
     const tail = entries.slice(-tailLines);
     const omitted = entries.length - headLines - tailLines;
-    const res = {};
+    res = {};
     for (const [k, v] of head) res[k] = pruneJsonObject(v, opts);
     res['_omitted'] = `... [已省略中间 ${omitted} 行输出] ...`;
     for (const [k, v] of tail) res[k] = pruneJsonObject(v, opts);
-    return res;
-  }
-
-  const res = {};
-  for (const [key, value] of entries) {
-    if (typeof value === 'string') {
-      if (value.length > maxChars) {
-        res[key] = pruneLines(value, headLines, tailLines, maxChars);
-      } else {
-        res[key] = value;
-      }
-    } else if (typeof value === 'object' && value !== null) {
+  } else {
+    res = {};
+    for (const [key, value] of entries) {
       res[key] = pruneJsonObject(value, opts);
-    } else {
-      res[key] = value;
     }
   }
-  return res;
+  return shrinkObjectByLength(res, maxChars, entries.length);
 }
 
 /**
@@ -319,8 +463,19 @@ export function pruneToolContent(content, options = {}) {
       try {
         const parsed = JSON.parse(content);
         const prunedObj = pruneJsonObject(parsed, opts);
+        const compact = JSON.stringify(prunedObj);
         const isMultiLine = content.includes('\n');
-        return isMultiLine ? JSON.stringify(prunedObj, null, 2) : JSON.stringify(prunedObj);
+        let serialized = isMultiLine ? JSON.stringify(prunedObj, null, 2) : compact;
+        // 绝不因 pretty-print 越剪越长；若格式化后反超原文或超出 maxChars 而紧凑版更短，改用紧凑版
+        if (serialized.length >= content.length || (isMultiLine && serialized.length > maxChars && compact.length < serialized.length)) {
+          serialized = compact;
+        }
+        if (serialized.length < content.length) {
+          return serialized;
+        }
+        // 兜底：若紧凑 JSON 仍不比原文短，改走文本行/字符折叠
+        const linePruned = pruneLines(content, headLines, tailLines, maxChars);
+        return linePruned.length < content.length ? linePruned : content;
       } catch {
         // 非合法 JSON，按纯文本行修剪
       }

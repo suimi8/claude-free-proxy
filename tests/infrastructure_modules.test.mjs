@@ -28,6 +28,31 @@ import {
   calculateTimingMetrics,
   StreamMetricsTracker
 } from '../src/stream-metrics.mjs';
+import { paceUpstreamDelay } from '../src/claude-web-client.mjs';
+
+test('paceUpstreamDelay: 默认关闭零等待；开启后并发调用拿到互不重叠的时间槽', () => {
+  // 未设置 UPSTREAM_MAX_RPS -> 整形关闭，零开销
+  delete process.env.UPSTREAM_MAX_RPS;
+  assert.equal(paceUpstreamDelay(1000), 0);
+
+  // 2 rps -> 最小间隔 500ms：首个调用立即放行，后续调用按间隔排队
+  process.env.UPSTREAM_MAX_RPS = '2';
+  try {
+    assert.equal(paceUpstreamDelay(1000), 0, '首个调用立即放行');
+    assert.equal(paceUpstreamDelay(1000), 500, '第二个调用等 500ms');
+    assert.equal(paceUpstreamDelay(1000), 1000, '第三个调用等 1000ms');
+    // 时间前进到槽位之后 -> 立即放行
+    assert.equal(paceUpstreamDelay(2300), 200, '进度追上后只差 200ms');
+    // rps=0 显式关闭
+    process.env.UPSTREAM_MAX_RPS = '0';
+    assert.equal(paceUpstreamDelay(3000), 0, '设 0 显式关闭');
+    // 非法值视为关闭
+    process.env.UPSTREAM_MAX_RPS = 'abc';
+    assert.equal(paceUpstreamDelay(3000), 0, '非法值视为关闭');
+  } finally {
+    delete process.env.UPSTREAM_MAX_RPS;
+  }
+});
 
 test('image-uploader: collectImages accurately extracts images across roles in prompt order', () => {
   const messages = [

@@ -14,7 +14,75 @@ const MAX_FETCH_CACHE = 100;
 
 export const SEARCH_CACHE = new Map(); // key -> { results, expiresAt }
 export const FETCH_CACHE = new Map();  // key -> { content, expiresAt }
-const IN_FLIGHT_SEARCHES = new Map();  // key -> Promise
+const IN_FLIGHT_SEARCHES = new Map();  // key -> { controller, totalWaiters, abortableWaiters, settled, promise }
+
+function makeAbortError(signal) {
+  if (signal?.reason instanceof Error) return signal.reason;
+  const msg = typeof signal?.reason === 'string' && signal.reason ? signal.reason : 'The operation was aborted';
+  return Object.assign(new Error(msg), { name: 'AbortError' });
+}
+
+/**
+ * 加入一次进行中的共享搜索（区分总等待数与可取消等待数）：
+ * - 不带 signal 的等待者同样计入 totalWaiters，防止带 signal 的等待者取消时误伤仍在等待结果的其他调用方
+ * - 只有当所有等待者均已取消离开（totalWaiters <= 0）且上游尚未完成时才 abort 共享请求
+ * @param {{ controller: AbortController, totalWaiters: number, abortableWaiters: number, settled: boolean, promise: Promise }} flight
+ * @param {AbortSignal} [signal]
+ */
+export function joinInFlight(flight, signal) {
+  if (!signal) {
+    flight.totalWaiters += 1;
+    return flight.promise.finally(() => {
+      flight.totalWaiters -= 1;
+    });
+  }
+  if (signal.aborted) {
+    if (flight.totalWaiters <= 0 && !flight.settled) flight.controller.abort();
+    return Promise.reject(makeAbortError(signal));
+  }
+  flight.totalWaiters += 1;
+  flight.abortableWaiters += 1;
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const cleanup = () => {
+      if (typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+    const onAbort = () => {
+      if (done) return;
+      done = true;
+      cleanup();
+      flight.totalWaiters -= 1;
+      flight.abortableWaiters -= 1;
+      if (flight.totalWaiters <= 0 && !flight.settled) {
+        flight.controller.abort();
+      }
+      reject(makeAbortError(signal));
+    };
+    if (typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    flight.promise.then(
+      (res) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        flight.totalWaiters -= 1;
+        flight.abortableWaiters -= 1;
+        resolve(res);
+      },
+      (err) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        flight.totalWaiters -= 1;
+        flight.abortableWaiters -= 1;
+        reject(err);
+      },
+    );
+  });
+}
 
 /**
  * 清除外挂工具所有缓存（测试或维护用）
@@ -47,6 +115,22 @@ export function getExternalToolsCacheStats() {
   };
 }
 
+const HTML_NAMED_ENTITIES = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+};
+
+function decodeSafeCodePoint(match, cp) {
+  if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+    return match;
+  }
+  return String.fromCodePoint(cp);
+}
+
 /**
  * HTML 实体解码工具
  * @param {string} str
@@ -54,22 +138,11 @@ export function getExternalToolsCacheStats() {
  */
 export function decodeHtmlEntities(str) {
   if (typeof str !== 'string') return '';
-  return str
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&#x27;/g, "'")
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&#(\d+);/g, (_, code) => {
-      const n = Number(code);
-      return Number.isFinite(n) ? String.fromCharCode(n) : _;
-    })
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
-      const n = parseInt(hex, 16);
-      return Number.isFinite(n) ? String.fromCharCode(n) : _;
-    });
+  return str.replace(/&(?:#(\d+)|#[xX]([0-9a-fA-F]+)|(amp|lt|gt|quot|apos|nbsp));/g, (match, dec, hex, named) => {
+    if (named) return HTML_NAMED_ENTITIES[named];
+    const cp = dec !== undefined ? Number.parseInt(dec, 10) : Number.parseInt(hex, 16);
+    return decodeSafeCodePoint(match, cp);
+  });
 }
 
 /**
@@ -135,36 +208,46 @@ export async function searchDuckDuckGo(query, count = 10, signal) {
   const maxCount = Math.max(1, Math.min(Number.isFinite(count) ? Math.floor(count) : 10, 50));
   const cacheKey = `${cleanQuery.toLowerCase()}:${maxCount}`;
 
-  // 1. 尝试读取缓存
+  // 1. 尝试读取缓存（命中时 delete + set 刷新为最新 LRU）
   const cached = SEARCH_CACHE.get(cacheKey);
   if (cached) {
     if (Date.now() < cached.expiresAt) {
+      SEARCH_CACHE.delete(cacheKey);
+      SEARCH_CACHE.set(cacheKey, cached);
       return cached.results;
     }
     SEARCH_CACHE.delete(cacheKey);
   }
 
   // 2. 并发合并（In-flight deduplication）
+  // 多个请求共享同一次上游搜索：只有当所有等待者都取消离开后，才真正 abort 上游请求
   if (IN_FLIGHT_SEARCHES.has(cacheKey)) {
-    return IN_FLIGHT_SEARCHES.get(cacheKey);
+    return joinInFlight(IN_FLIGHT_SEARCHES.get(cacheKey), signal);
   }
 
-  const execute = (async () => {
+  if (signal?.aborted) {
+    return Promise.reject(makeAbortError(signal));
+  }
+
+  const controller = new AbortController();
+  const flight = { controller, totalWaiters: 0, abortableWaiters: 0, settled: false, promise: null };
+  flight.promise = (async () => {
     try {
-      let results = await doFetchDuckDuckGo(cleanQuery, maxCount, signal);
+      let results = await doFetchDuckDuckGo(cleanQuery, maxCount, controller.signal);
 
       // 若未搜出结果且原词包含复杂标点，尝试清洗后重试一次
       if ((!results || !results.length) && /["'+\\-]/i.test(cleanQuery)) {
         const simplified = cleanQuery.replace(/["'+\\-]/g, ' ').replace(/\s+/g, ' ').trim();
         if (simplified && simplified !== cleanQuery) {
           try {
-            results = await doFetchDuckDuckGo(simplified, maxCount, signal);
+            results = await doFetchDuckDuckGo(simplified, maxCount, controller.signal);
           } catch {}
         }
       }
 
       // 写入缓存
       if (Array.isArray(results)) {
+        if (SEARCH_CACHE.has(cacheKey)) SEARCH_CACHE.delete(cacheKey);
         SEARCH_CACHE.set(cacheKey, {
           results,
           expiresAt: Date.now() + SEARCH_CACHE_TTL,
@@ -175,12 +258,13 @@ export async function searchDuckDuckGo(query, count = 10, signal) {
       }
       return results;
     } finally {
+      flight.settled = true;
       IN_FLIGHT_SEARCHES.delete(cacheKey);
     }
   })();
 
-  IN_FLIGHT_SEARCHES.set(cacheKey, execute);
-  return execute;
+  IN_FLIGHT_SEARCHES.set(cacheKey, flight);
+  return joinInFlight(flight, signal);
 }
 
 /**
@@ -197,10 +281,12 @@ export async function fetchWebContent(targetUrl, signal) {
   }
   const cleanUrl = targetUrl.trim();
 
-  // 缓存命中检查
+  // 缓存命中检查（delete + set 刷新为最新 LRU）
   const cached = FETCH_CACHE.get(cleanUrl);
   if (cached) {
     if (Date.now() < cached.expiresAt) {
+      FETCH_CACHE.delete(cleanUrl);
+      FETCH_CACHE.set(cleanUrl, cached);
       return cached.content;
     }
     FETCH_CACHE.delete(cleanUrl);
@@ -217,6 +303,7 @@ export async function fetchWebContent(targetUrl, signal) {
     .trim();
   const content = text.slice(0, 50000);
 
+  if (FETCH_CACHE.has(cleanUrl)) FETCH_CACHE.delete(cleanUrl);
   FETCH_CACHE.set(cleanUrl, {
     content,
     expiresAt: Date.now() + FETCH_CACHE_TTL,

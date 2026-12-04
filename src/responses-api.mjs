@@ -9,12 +9,14 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { extractPseudoToolCalls, findToolCallTrigger } from './pseudo-tools.mjs';
 import { imagesOfContent } from './image-uploader.mjs';
-import { safeWrite } from './chat-protocol.mjs';
+import { declaredNamesOf, safeWrite } from './chat-protocol.mjs';
 import { DATA } from './paths.mjs';
 
 export { safeWrite };
 
 const RESPONSES_TTL_MS = 2 * 60 * 60 * 1000; // 2 小时未访问自动淘汰
+const RESPONSES_SAVE_DEBOUNCE_MS = 500;
+const RESPONSES_PRUNE_INTERVAL_MS = 15 * 60 * 1000;
 
 /**
  * 获取响应暂存最大容量（默认 50，支持环境变量 RESPONSES_STORE_MAX 弹性扩展）
@@ -28,28 +30,97 @@ export function getMaxStoreSize() {
  */
 export const RESP_STORE = new Map();
 
+let saveTimer = null;
+let cacheVersion = 0;
+let lastSyncSaveVersion = -1;
+let writeChain = Promise.resolve();
+
 function getRespCacheFile() {
   return path.join(DATA, 'usage', '.responses_cache.json');
 }
 
+function pruneExpiredResponses(now = Date.now()) {
+  let pruned = 0;
+  for (const [id, val] of RESP_STORE.entries()) {
+    if (!val || (val.savedAt && now - val.savedAt > RESPONSES_TTL_MS)) {
+      RESP_STORE.delete(id);
+      pruned++;
+    }
+  }
+  return pruned;
+}
+
+function collectValidResponses(now = Date.now()) {
+  pruneExpiredResponses(now);
+  const items = [];
+  for (const [id, val] of RESP_STORE.entries()) {
+    items.push({ id, ...val });
+  }
+  return items;
+}
+
 /**
- * 保存暂存响应至磁盘（持久化）
+ * 保存暂存响应至磁盘（同步落盘，供退出或显式刷盘使用）
  */
 export function saveResponsesCache(filePath = null) {
   try {
-    const file = filePath || getRespCacheFile();
-    const now = Date.now();
-    const items = [];
-    for (const [id, val] of RESP_STORE.entries()) {
-      if (!val || (val.savedAt && now - val.savedAt > RESPONSES_TTL_MS)) continue;
-      items.push({ id, ...val });
+    if (!filePath && saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
     }
+    const ver = cacheVersion;
+    const file = filePath || getRespCacheFile();
+    const items = collectValidResponses();
+    const tmp = `${file}.${randomUUID()}.tmp`;
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(file, JSON.stringify(items), { mode: 0o600, encoding: 'utf8' });
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(items), { mode: 0o600, encoding: 'utf8' });
+      fs.renameSync(tmp, file);
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
+    if (!filePath) lastSyncSaveVersion = ver;
     return true;
   } catch {
     return false;
   }
+}
+
+function flushResponsesCacheAsync() {
+  writeChain = writeChain.then(async () => {
+    const ver = cacheVersion;
+    if (ver <= lastSyncSaveVersion) return true;
+    const file = getRespCacheFile();
+    const items = collectValidResponses();
+    const tmp = `${file}.${randomUUID()}.tmp`;
+    try {
+      await fs.promises.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+      await fs.promises.writeFile(tmp, JSON.stringify(items), { mode: 0o600, encoding: 'utf8' });
+      if (lastSyncSaveVersion >= ver) {
+        await fs.promises.rm(tmp, { force: true });
+        return true;
+      }
+      await fs.promises.rename(tmp, file);
+      return true;
+    } catch {
+      try { await fs.promises.rm(tmp, { force: true }); } catch {}
+      return false;
+    }
+  });
+  return writeChain;
+}
+
+/**
+ * 防抖异步落盘暂存响应（默认 500ms，定时器不阻塞进程退出）
+ */
+export function scheduleSaveResponsesCache(delayMs = RESPONSES_SAVE_DEBOUNCE_MS) {
+  if (saveTimer) clearTimeout(saveTimer);
+  const ms = Number.isFinite(delayMs) && delayMs >= 0 ? delayMs : RESPONSES_SAVE_DEBOUNCE_MS;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    void flushResponsesCacheAsync();
+  }, ms);
+  saveTimer.unref?.();
 }
 
 /**
@@ -71,14 +142,21 @@ export function loadResponsesCache(filePath = null) {
       RESP_STORE.set(id, val);
       loaded++;
     }
+    if (loaded > 0) cacheVersion++;
     return loaded;
   } catch {
     return 0;
   }
 }
 
-// 模块加载时尝试恢复未过期的会话上下文
+// 模块加载时尝试恢复未过期的会话上下文，并定期清理过期条目
 try { loadResponsesCache(); } catch {}
+setInterval(() => {
+  if (pruneExpiredResponses() > 0) {
+    cacheVersion++;
+    scheduleSaveResponsesCache();
+  }
+}, RESPONSES_PRUNE_INTERVAL_MS).unref?.();
 
 /**
  * 生成新响应 ID
@@ -106,11 +184,14 @@ export function newItemId(prefix = 'item') {
  */
 export function rememberResponse(owner, id, response, messages) {
   if (!response || response.store === false) return;
+  pruneExpiredResponses();
   RESP_STORE.set(id, { owner, response, messages, savedAt: Date.now() });
   const maxLimit = getMaxStoreSize();
   while (RESP_STORE.size > maxLimit) {
     RESP_STORE.delete(RESP_STORE.keys().next().value);
   }
+  cacheVersion++;
+  scheduleSaveResponsesCache();
 }
 
 /**
@@ -123,6 +204,7 @@ export function getResponse(id) {
   if (!item) return undefined;
   if (item.savedAt && Date.now() - item.savedAt > RESPONSES_TTL_MS) {
     RESP_STORE.delete(id);
+    cacheVersion++;
     return undefined;
   }
   return item;
@@ -133,10 +215,8 @@ export function getResponse(id) {
  */
 export function clearResponses() {
   RESP_STORE.clear();
-  try {
-    const file = getRespCacheFile();
-    if (fs.existsSync(file)) fs.unlinkSync(file);
-  } catch {}
+  cacheVersion++;
+  scheduleSaveResponsesCache();
 }
 
 /**
@@ -150,21 +230,56 @@ export function clearResponses() {
  * @param {object} t
  * @returns {object|null}
  */
+// 托管型工具（web_search / tool_search / mcp 等）由客户端或上游自行执行，本代理没有执行器。
+// 伪造一个同名空壳函数只会让模型照着假名字乱调，这里直接丢弃并告警。
+const HOSTED_TOOL_TYPES = new Set([
+  'web_search', 'web_search_preview', 'web_search_preview_2025_03_11',
+  'local_shell', 'image_generation', 'computer_use', 'computer_use_preview',
+  'tool_search', 'mcp', 'file_search', 'code_interpreter',
+]);
+
 export function normalizeTool(t) {
   if (!t || typeof t !== 'object') return null;
+  if (typeof t.type === 'string' && HOSTED_TOOL_TYPES.has(t.type)) return null;
   const f = (t.function && typeof t.function === 'object') ? t.function : t;
-  const name = f.name || t.name || (typeof t.type === 'string' ? t.type : '');
+  const name = String(f.name || t.name || ''); // 不回退成 type：伪造名字会诱导模型调用不存在的工具
   if (!name) return null;
   const schema = f.parameters || f.input_schema || t.parameters || t.input_schema ||
     t.schema || (t.format && typeof t.format === 'object' ? t.format : null) ||
     (t.custom && typeof t.custom === 'object' ? t.custom : null);
   return {
     type: 'function',
-    name: String(name).slice(0, 64),
+    name: name.slice(0, 64),
     description: String(f.description || t.description || '').slice(0, 1000),
     parameters: (schema && typeof schema === 'object' && !Array.isArray(schema))
       ? schema : { type: 'object', properties: {} },
   };
+}
+
+/**
+ * 展开 namespace 组工具（延迟加载容器）成独立函数：
+ * {type:'namespace', namespace:'mcp__windows_mcp', tools:[{name:'Screenshot',...}]}
+ * -> {name:'mcp__windows_mcp__Screenshot', ...}，与 Codex 的命名规则一致。
+ * 无法承载的子工具记入 skipped，供调用方告警。
+ */
+export function expandTools(rawTools) {
+  const out = [];
+  const skipped = [];
+  for (const t of (Array.isArray(rawTools) ? rawTools : [])) {
+    if (t && typeof t === 'object' && t.type === 'namespace' && Array.isArray(t.tools)) {
+      const ns = typeof t.namespace === 'string' ? t.namespace
+        : (typeof t.name === 'string' ? t.name : '');
+      for (const child of t.tools) {
+        const n = normalizeTool(child);
+        if (!n) { skipped.push(child?.type || child?.name || '?'); continue; }
+        out.push(ns ? { ...n, name: `${ns}__${n.name}`.slice(0, 64) } : n);
+      }
+      continue;
+    }
+    const n = normalizeTool(t);
+    if (n) out.push(n); else skipped.push(t?.type || '?');
+  }
+  return { tools: out, skipped };
 }
 
 /**
@@ -260,7 +375,7 @@ export function responsesInputToMessages(input) {
  * Responses 请求体 -> chat 形状（messages/tools/system），供 runCompletion 消费
  * @param {object} rb
  * @param {string} [owner]
- * @returns {{messages: Array, system?: string, tools?: Array, reasoning_effort?: string}}
+ * @returns {{messages: Array, stream: boolean, system?: string, tools?: Array, reasoning_effort?: string}}
  */
 export function responsesToChat(rb = {}, owner = null) {
   const systems = [];
@@ -289,7 +404,7 @@ export function responsesToChat(rb = {}, owner = null) {
   }
   messages.push(...responsesInputToMessages(rb.input));
 
-  const chat = { messages };
+  const chat = { messages, stream: rb.stream === true };
   if (systems.length) chat.system = systems.join('\n\n');
 
   // 思考档位：Responses 的 reasoning:{effort}（或 reasoning_effort）传下去
@@ -300,12 +415,13 @@ export function responsesToChat(rb = {}, owner = null) {
   if (rb.tool_choice === 'none') return chat; // 显式要求不给工具
   const rawTools = Array.isArray(rb.tools) ? rb.tools : [];
   if (rawTools.length && process.env.TOOL_PASSTHROUGH !== 'off') {
-    const mapped = rawTools.map(normalizeTool).filter(Boolean);
+    const { tools: mapped, skipped } = expandTools(rawTools);
     if (mapped.length) chat.tools = mapped;
-    const dropped = rawTools.length - mapped.length;
-    if (dropped > 0) console.warn(`[responses] 跳过 ${dropped} 个无法识别的工具定义（缺 name / type）`);
-    console.log('[responses] tools:', rawTools.map((t) =>
-      `${t?.type || '?'}:${normalizeTool(t)?.name || 'dropped'}`).join(', '));
+    if (skipped.length) {
+      console.warn(`[responses] 跳过 ${skipped.length} 个本代理无法承载的工具（托管型/未命名）: ${[...new Set(skipped)].join(', ')}`);
+    }
+    console.log('[responses] tools:', rawTools.map((t) => t?.type || '?').join(', ') || '(none)',
+      '-> 声明给上游:', mapped.map((m) => m.name).join(', ') || '(none)');
   } else if (rawTools.length) {
     console.warn(`[responses] TOOL_PASSTHROUGH=off，忽略全部 ${rawTools.length} 个工具定义`);
   }
@@ -443,6 +559,8 @@ export async function sendResponsesResult(res, run, model, id, rb = {}, baseMess
   let pseudoToolMode = false;
   let finishedToolEmitted = false;
   const SAFE_WINDOW = 25;
+  // 仅当请求声明了同名工具时才把正文伪工具标记转成 function_call；run 不带 upBody 时不过滤
+  const declaredNames = run?.upBody ? declaredNamesOf(run.upBody.tools) : null;
 
   const ensureMsgRef = async () => {
     if (!msgRef) {
@@ -462,7 +580,7 @@ export async function sendResponsesResult(res, run, model, id, rb = {}, baseMess
   const flushFallbackToolsIfNeeded = async () => {
     if (aborted || slot.size > 0 || finishedToolEmitted) return;
     if (pseudoToolMode || findToolCallTrigger(text) !== -1) {
-      const extracted = extractPseudoToolCalls(text);
+      const extracted = extractPseudoToolCalls(text, declaredNames);
       if (extracted.toolCalls.length > 0) {
         console.log(`[tool_fallback] (Responses API) 拦截到模型正文输出伪工具/XML指令，已自动转换为 ${extracted.toolCalls.length} 个原生 function_call`);
         // 1. 如果有未发送的前置干净文本，补发
@@ -653,7 +771,7 @@ export async function sendResponsesResult(res, run, model, id, rb = {}, baseMess
     if (res?.destroyed || e.name === 'AbortError' || !send) throw e;
     run?.release?.(false, e.message);
     const response = shell('failed', items, null);
-    response.error = { code: 'upstream_error', message: e.message };
+    response.error = { code: e.status === 429 ? 'rate_limit_exceeded' : 'upstream_error', message: e.message };
     await send('response.failed', { response });
     if (!res.destroyed && !res.writableEnded) res?.end?.();
     return response;

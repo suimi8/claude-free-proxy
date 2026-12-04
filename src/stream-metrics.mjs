@@ -53,7 +53,8 @@ export function countTokens(s) {
 /**
  * 估算请求逻辑输入 Tokens（含剪枝后 prompt 与序列化后的 tools）
  */
-export function estimateInputTokens({ prompt, tools } = {}) {
+export function estimateInputTokens(arg = {}) {
+  const { prompt, tools } = arg || {};
   const pTokens = prompt ? countTokens(prompt) : 0;
   const tTokens = tools ? countTokens(typeof tools === 'string' ? tools : JSON.stringify(tools)) : 0;
   return Math.max(1, pTokens + tTokens);

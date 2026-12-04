@@ -9,6 +9,10 @@
  * 按天存 usage/YYYY-MM-DD.jsonl（追加写、重启不丢、不覆盖），
  * 提供：分账号 / 分模型 / 按小时 / 全局汇总 / 请求明细。
  *
+ * 聚合走内存索引：启动时把保留期内的日志读一次，按「天 × 账号 × 模型」分桶，
+ * record() 增量累加，summary() 只做桶合并，不再反复读盘。
+ * 超过 USAGE_RETENTION_DAYS（默认 90）的日志文件在启动时与每天删除一次。
+ *
  * 缓存命中口径（与 new-api 类看板一致）：
  *   cache_hit_rate = cached_tokens / input_tokens
  *   new_input      = input - cached
@@ -26,9 +30,26 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { isCjkCodePoint } from './stream-metrics.mjs';
 
 const DAY = 24 * 60 * 60 * 1000;
+const RETENTION_DAYS_DEFAULT = 90;
+const IDX_MAX = 10_000;
+const RECENT_MAX = 50;
+const DAY_FILE = /^(\d{4})-(\d{2})-(\d{2})\.jsonl$/;
 const sha = s => createHash('sha1').update(s).digest('hex').slice(0, 16);
+
+/**
+ * 日志打码。邮箱只留本地部分首字符与域名（a***@domain.com）；
+ * 其余首尾各留 2 个字符。emailsOnly 为真时非邮箱字符串原样返回。
+ */
+export function maskLabel(label, emailsOnly = false) {
+  const s = String(label ?? '');
+  const m = /^([^\s@]+)@([^\s@]+)$/.exec(s);
+  if (m) return m[1].slice(0, 1) + '***@' + m[2];
+  if (emailsOnly || !s) return s;
+  return s.length <= 4 ? s.slice(0, 1) + '***' : s.slice(0, 2) + '***' + s.slice(-2);
+}
 
 function dayFile(dir, ts) {
   const d = new Date(ts);
@@ -39,12 +60,134 @@ function hourKey(ts) {
   const d = new Date(ts);
   return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:00`;
 }
+const LOG_READ_CHUNK_BYTES = 64 * 1024;
+
 function readLines(file) {
   try {
     return fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean).map(l => {
       try { return JSON.parse(l); } catch { return null; }
     }).filter(Boolean);
   } catch { return []; }
+}
+
+/**
+ * 从文件尾部按 64KB 分块倒序逐行扫描（严格按 0x0A 字节切分，避免截断多字节 UTF-8 字符）。
+ * 每处理完一个块检查 shouldStop()，凑够所需条数后立即停止读盘。
+ */
+function forEachLineReverse(file, onLine, shouldStop) {
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r');
+    const totalSize = fs.fstatSync(fd).size;
+    if (totalSize === 0) return;
+    let pos = totalSize;
+    let carry = null;
+
+    while (pos > 0) {
+      const readSize = Math.min(LOG_READ_CHUNK_BYTES, pos);
+      const start = pos - readSize;
+      const chunk = Buffer.allocUnsafe(readSize);
+      const bytesRead = fs.readSync(fd, chunk, 0, readSize, start);
+      if (bytesRead <= 0) break;
+      const slice = bytesRead === readSize ? chunk : chunk.subarray(0, bytesRead);
+      const combined = carry ? Buffer.concat([slice, carry]) : slice;
+
+      let parseStart = 0;
+      if (start > 0) {
+        const firstNl = combined.indexOf(0x0a);
+        if (firstNl === -1) {
+          carry = combined;
+          pos = start;
+          continue;
+        }
+        carry = firstNl > 0 ? Buffer.from(combined.subarray(0, firstNl)) : null;
+        parseStart = firstNl + 1;
+      } else {
+        carry = null;
+      }
+
+      let lineEnd = combined.length;
+      while (lineEnd > parseStart) {
+        const nlIdx = combined.lastIndexOf(0x0a, lineEnd - 1);
+        const lineStart = nlIdx >= parseStart ? nlIdx + 1 : parseStart;
+        if (lineEnd > lineStart) {
+          const raw = combined.subarray(lineStart, lineEnd).toString('utf8').trim();
+          if (raw) onLine(raw);
+        }
+        lineEnd = nlIdx;
+      }
+
+      if (shouldStop?.()) return;
+      pos = start;
+    }
+
+    if (carry && carry.length) {
+      const raw = carry.toString('utf8').trim();
+      if (raw) onLine(raw);
+    }
+  } catch {
+    /* ignore missing or unreadable day files */
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+function countCjkAndOther(str) {
+  let cjk = 0, other = 0;
+  for (const ch of str) {
+    if (isCjkCodePoint(ch.codePointAt(0))) cjk++;
+    else other++;
+  }
+  return { cjk, other };
+}
+
+// summary() 用到的全部聚合量；from / to 是该桶内最早、最晚的 ts。
+const AGG_SUMS = ['requests', 'ok', 'input', 'output', 'cached', 'newInput', 'hits', 'latencySum',
+  'tpsSum', 'tpsN', 'textTokSum', 'writeMsSum', 'thinkMsSum', 'idleMsSum', 'idleN'];
+class Agg {
+  constructor() {
+    Object.assign(this, { requests: 0, ok: 0, input: 0, output: 0, cached: 0, newInput: 0, hits: 0, latencySum: 0,
+      tpsSum: 0, tpsN: 0, textTokSum: 0, writeMsSum: 0, thinkMsSum: 0, idleMsSum: 0, idleN: 0, from: Infinity, to: -Infinity });
+  }
+  add(e) {
+    this.requests++;
+    if (e.ok) this.ok++;
+    this.input += e.input_tokens || 0;
+    this.output += e.output_tokens || 0;
+    this.cached += e.cached_tokens || 0;
+    this.newInput += e.new_input_tokens ?? 0;
+    if (e.cache_hit) this.hits++;
+    this.latencySum += e.latency_ms || 0;
+    if (e.tps > 0) { this.tpsSum += e.tps; this.tpsN++; }
+    this.textTokSum += e.text_tokens || 0;
+    this.writeMsSum += e.write_ms || 0;
+    this.thinkMsSum += e.think_ms || 0;
+    if (e.idle_ms > 0) { this.idleMsSum += e.idle_ms; this.idleN++; }
+    const ts = e.ts || 0;
+    if (ts < this.from) this.from = ts;
+    if (ts > this.to) this.to = ts;
+  }
+  merge(o) {
+    for (const k of AGG_SUMS) this[k] += o[k];
+    if (o.from < this.from) this.from = o.from;
+    if (o.to > this.to) this.to = o.to;
+  }
+}
+const hourZero = () => ({ requests: 0, input_tokens: 0, output_tokens: 0, cached_tokens: 0 });
+// 最近 N 条的环形缓冲，按 ts 升序保持有序，summary().logs 直接取用
+function pushRecent(list, e) {
+  let i = list.length;
+  while (i > 0 && list[i - 1].ts > e.ts) i--;
+  if (i === 0 && list.length >= RECENT_MAX) return;
+  list.splice(i, 0, e);
+  if (list.length > RECENT_MAX) list.shift();
+}
+function bumpHour(map, hk, e) {
+  const h = map.get(hk) || hourZero();
+  h.requests++; h.input_tokens += e.input_tokens || 0; h.output_tokens += e.output_tokens || 0; h.cached_tokens += e.cached_tokens || 0;
+  map.set(hk, h);
 }
 
 /**
@@ -60,14 +203,24 @@ export function prefixOf(body, accountId = '', model = '') {
     system: systems.join('\n'),
     tools: JSON.stringify(body?.tools || []),
   };
-  const base = sha(`${accountId}|${model}|${JSON.stringify(head)}|0`);
-  const candidates = [{ hash: base, tokens: Math.ceil(JSON.stringify(head).length / 4) }];
-  let acc = JSON.stringify(head).length;
+  const headStr = JSON.stringify(head);
+  const headCounts = countCjkAndOther(headStr);
+  let accCjk = headCounts.cjk;
+  let accOther = headCounts.other;
+  let acc = headStr.length;
+  const base = sha(`${accountId}|${model}|${headStr}|0`);
+  const candidates = [{ hash: base, tokens: Math.ceil(accCjk + accOther / 4) }];
   for (let i = 0; i < msgs.length - 1; i++) {
     const m = msgs[i];
     const seg = JSON.stringify({ r: m.role, c: typeof m.content === 'string' ? m.content : JSON.stringify(m.content || '') });
+    const segCounts = countCjkAndOther(seg);
+    accCjk += segCounts.cjk;
+    accOther += segCounts.other + 1;
     acc += seg.length + 1;
-    candidates.push({ hash: sha(`${accountId}|${model}|${JSON.stringify(head)}|${i + 1}|${sha(seg)}|${candidates[i].hash}`), tokens: Math.ceil(acc / 4) });
+    candidates.push({
+      hash: sha(`${accountId}|${model}|${headStr}|${i + 1}|${sha(seg)}|${candidates[i].hash}`),
+      tokens: Math.ceil(accCjk + accOther / 4),
+    });
   }
   return {
     hash: candidates[candidates.length - 1].hash,       // 最长前缀
@@ -81,25 +234,78 @@ export function createUsageLog(opts = {}) {
   const dir = opts.dir;
   const mode = opts.mode || process.env.CACHE_MODE || 'stats';
   const ttl = +(opts.ttlMs || process.env.CACHE_TTL_MS || 5 * 60 * 1000);
+  const retentionDays = Math.max(1, +(opts.retentionDays || process.env.USAGE_RETENTION_DAYS) || RETENTION_DAYS_DEFAULT);
+  const defaultPricePerMillionTokens = opts.pricePerMillionTokens;
+  const getPricePerMillionTokens = typeof opts.getPricePerMillionTokens === 'function' ? opts.getPricePerMillionTokens : null;
   fs.mkdirSync(dir, { recursive: true });
 
   // hash -> 最近一次出现（内存索引，重启后由当天日志重建）
   const idx = new Map();
   function key(accountId, hash) { return `${accountId}|${hash}`; }
-  function rebuild() {
-    const rows = readLines(dayFile(dir, Date.now()));
+  function remember(k, ts, tokens) {
+    idx.set(k, { ts, tokens });
+    while (idx.size > IDX_MAX) idx.delete(idx.keys().next().value);
+  }
+  function rebuild(rows) {
     for (const e of rows) {
       if (e.ok === false) continue;
       for (const c of (e.prefix_candidates || [])) {
         const k = key(e.account_id, c.hash);
         const prev = idx.get(k);
-        if (!prev || prev.ts < e.ts) {
-          idx.set(k, { ts: e.ts, tokens: c.tokens });
-        }
+        if (!prev || prev.ts < e.ts) remember(k, e.ts, c.tokens);
       }
     }
   }
-  rebuild();
+  function cleanupExpired() {
+    const now = Date.now();
+    for (const [k, v] of idx) if (now - v.ts > ttl) idx.delete(k);
+  }
+
+  // 内存聚合索引：byDay[天] = { total, hours, recent, cells[账号][模型] = { agg, label, hours, recent } }
+  const byDay = new Map();
+  function track(day, e) {
+    let d = byDay.get(day);
+    if (!d) byDay.set(day, d = { total: new Agg(), hours: new Map(), recent: [], cells: new Map() });
+    d.total.add(e);
+    const hk = hourKey(e.ts);
+    bumpHour(d.hours, hk, e);
+    pushRecent(d.recent, e);
+    const ak = e.account_id || 'unknown', mk = e.model || 'unknown';
+    let models = d.cells.get(ak);
+    if (!models) d.cells.set(ak, models = new Map());
+    let c = models.get(mk);
+    if (!c) models.set(mk, c = { agg: new Agg(), label: e.account_label || ak, hours: new Map(), recent: [] });
+    c.agg.add(e);
+    bumpHour(c.hours, hk, e);
+    pushRecent(c.recent, e);
+  }
+
+  function purgeExpired() {
+    const now = new Date();
+    const cutoff = new Date(now.getFullYear(), now.getMonth(), now.getDate() - retentionDays).getTime();
+    let names;
+    try { names = fs.readdirSync(dir); } catch { return; }
+    for (const name of names) {
+      const m = DAY_FILE.exec(name);
+      if (!m) continue;
+      if (new Date(+m[1], +m[2] - 1, +m[3]).getTime() >= cutoff) continue;
+      try { fs.unlinkSync(path.join(dir, name)); }
+      catch (err) { console.warn('[usage] purge failed:', err.message); }
+    }
+  }
+  function loadIndex() {
+    purgeExpired();
+    const today = path.basename(dayFile(dir, Date.now()), '.jsonl');
+    let names;
+    try { names = fs.readdirSync(dir).filter(f => DAY_FILE.test(f)).sort(); }
+    catch { names = []; }
+    for (const name of names) {
+      const rows = readLines(path.join(dir, name));
+      for (const e of rows) track(path.basename(name, '.jsonl'), e);
+      if (name.slice(0, -6) === today) rebuild(rows);
+    }
+  }
+  loadIndex();
 
   function record(e) {
     const ts = e.ts || Date.now();
@@ -107,7 +313,7 @@ export function createUsageLog(opts = {}) {
     const entry = {
       ts,
       account_id: e.account_id || '',
-      account_label: e.account_label || '',
+      account_label: maskLabel(e.account_label),
       model: e.model || '',
       api: e.api || 'chat.completions',
       attempts: e.attempts ?? 1,
@@ -121,8 +327,9 @@ export function createUsageLog(opts = {}) {
       prefix_hash: e.prefix_hash || '',
       prefix_tokens: e.prefix_tokens || 0,
       prefix_candidates: candidates.map(c => ({ hash: c.hash, tokens: c.tokens })),
-      conv_id: e.conv_id || '',
-      parent_uuid: e.parent_uuid || '',
+      // 会话句柄只在 reuse 模式下写入日志，stats / off 模式置 null
+      conv_id: mode === 'reuse' ? (e.conv_id || '') : null,
+      parent_uuid: mode === 'reuse' ? (e.parent_uuid || '') : null,
       reused_upstream: !!e.reused_upstream,
       status: e.status ?? 200,
       ok: e.ok !== false,
@@ -161,13 +368,13 @@ export function createUsageLog(opts = {}) {
     try { fs.appendFileSync(dayFile(dir, ts), JSON.stringify(entry) + '\n', 'utf8'); }
     catch (err) { console.warn('[usage] append failed:', err.message); }
 
+    track(path.basename(dayFile(dir, ts), '.jsonl'), entry);
+
     if (!entry.ok) return entry;
     for (const c of candidates) {
       const k = key(entry.account_id, c.hash);
       const prev = idx.get(k);
-      if (!prev || prev.ts <= ts) {
-        idx.set(k, { ts, tokens: c.tokens });
-      }
+      if (!prev || prev.ts <= ts) remember(k, ts, c.tokens);
     }
     return entry;
   }
@@ -222,98 +429,159 @@ export function createUsageLog(opts = {}) {
     };
   }
 
-  function allEntries(range = 'today') {
+  function rangeFilesDesc(range = 'today') {
     const now = Date.now();
-    let files;
-    if (range === 'today') files = [dayFile(dir, now)];
-    else if (range === 'yesterday') files = [dayFile(dir, now - DAY)];
-    else if (range === '7d') files = Array.from({ length: 7 }, (_, i) => dayFile(dir, now - i * DAY));
-    else {
-      try { files = fs.readdirSync(dir).filter(f => f.endsWith('.jsonl')).map(f => path.join(dir, f)); }
-      catch { files = []; }
+    if (range === 'today') return [dayFile(dir, now)];
+    if (range === 'yesterday') return [dayFile(dir, now - DAY)];
+    if (range === '7d') return Array.from({ length: 7 }, (_, i) => dayFile(dir, now - i * DAY));
+    try {
+      return fs.readdirSync(dir)
+        .filter(f => f.endsWith('.jsonl'))
+        .sort()
+        .reverse()
+        .map(f => path.join(dir, f));
+    } catch {
+      return [];
     }
-    return files.flatMap(readLines).sort((a, b) => a.ts - b.ts);
   }
 
-  function summary(range = 'today', filter = {}) {
-    let rows = allEntries(range);
-    if (filter.accountId) rows = rows.filter(r => r.account_id === filter.accountId);
-    if (filter.model) rows = rows.filter(r => r.model === filter.model);
-
-    const hours = new Map(), accounts = new Map(), models = new Map();
-    let requests = 0, okRequests = 0, input = 0, output = 0, cached = 0, newInput = 0, hits = 0, latencySum = 0;
-    // 真实输出速度的聚合
-    let tpsSum = 0, tpsN = 0, textTokSum = 0, writeMsSum = 0, thinkMsSum = 0, idleMsSum = 0, idleN = 0;
-
-    for (const e of rows) {
-      requests++;
-      if (e.ok) okRequests++;
-      input += e.input_tokens || 0;
-      output += e.output_tokens || 0;
-      cached += e.cached_tokens || 0;
-      newInput += e.new_input_tokens ?? 0;
-      if (e.cache_hit) hits++;
-      latencySum += e.latency_ms || 0;
-      if (e.tps > 0) { tpsSum += e.tps; tpsN++; }
-      textTokSum += e.text_tokens || 0;
-      writeMsSum += e.write_ms || 0;
-      thinkMsSum += e.think_ms || 0;
-      if (e.idle_ms > 0) { idleMsSum += e.idle_ms; idleN++; }
-
-      const hk = hourKey(e.ts);
-      const h = hours.get(hk) || { hour: hk, requests: 0, input_tokens: 0, output_tokens: 0, cached_tokens: 0 };
-      h.requests++; h.input_tokens += e.input_tokens || 0; h.output_tokens += e.output_tokens || 0; h.cached_tokens += e.cached_tokens || 0;
-      hours.set(hk, h);
-
-      const ak = e.account_id || 'unknown';
-      const a = accounts.get(ak) || {
-        account_id: ak, account_label: e.account_label || ak, requests: 0, ok_requests: 0,
-        input_tokens: 0, output_tokens: 0, cached_tokens: 0, new_input_tokens: 0, cache_hits: 0,
-      };
-      a.requests++; if (e.ok) a.ok_requests++;
-      a.input_tokens += e.input_tokens || 0; a.output_tokens += e.output_tokens || 0;
-      a.cached_tokens += e.cached_tokens || 0; a.new_input_tokens += e.new_input_tokens ?? 0;
-      if (e.cache_hit) a.cache_hits++;
-      accounts.set(ak, a);
-
-      const mk = e.model || 'unknown';
-      const m = models.get(mk) || { model: mk, requests: 0, input_tokens: 0, output_tokens: 0 };
-      m.requests++; m.input_tokens += e.input_tokens || 0; m.output_tokens += e.output_tokens || 0;
-      models.set(mk, m);
-    }
-    for (const a of accounts.values()) {
-      a.total_tokens = a.input_tokens + a.output_tokens;
-      a.cache_hit_rate = a.input_tokens ? a.cached_tokens / a.input_tokens : 0;
-    }
-    for (const m of models.values()) m.total_tokens = m.input_tokens + m.output_tokens;
-
-    return {
-      range, from: rows.length ? rows[0].ts : null, to: rows.length ? rows[rows.length - 1].ts : null,
-      total_requests: requests, ok_requests: okRequests,
-      total_input_tokens: input, total_output_tokens: output, total_tokens: input + output,
-      new_input_tokens: newInput, cached_tokens: cached,
-      cache_hit_rate: input ? cached / input : 0,
-      cache_hit_requests: hits,
-      cache_hit_request_rate: requests ? hits / requests : 0,
-      avg_latency_ms: requests ? Math.round(latencySum / requests) : 0,
-      // ---- 真实输出速度（正文 token ÷ 真正在写正文的时间）----
-      avg_tps: tpsN ? +(tpsSum / tpsN).toFixed(1) : 0,
-      avg_tps_weighted: writeMsSum > 0 ? +((textTokSum / (writeMsSum / 1000)).toFixed(1)) : 0,
-      avg_think_ms: okRequests ? Math.round(thinkMsSum / okRequests) : 0,
-      avg_idle_ms: idleN ? Math.round(idleMsSum / idleN) : 0,
-      cost: null, estimated: true, cache_mode: mode, cache_ttl_ms: ttl,
-      hourly: [...hours.values()].sort((a, b) => a.hour.localeCompare(b.hour)),
-      by_account: [...accounts.values()].sort((a, b) => b.total_tokens - a.total_tokens),
-      by_model: [...models.values()].sort((a, b) => b.total_tokens - a.total_tokens),
-      logs: rows.slice(-50).reverse(),
+  function buildLogFilter(query = {}) {
+    const accountId = query.accountId ? String(query.accountId) : '';
+    const statusRaw = query.status != null ? String(query.status).trim().toLowerCase() : '';
+    const statusNum = /^\d{3}$/.test(statusRaw) ? Number(statusRaw) : null;
+    const q = query.q != null ? String(query.q).trim().toLowerCase() : '';
+    return row => {
+      if (accountId && row.account_id !== accountId) return false;
+      if (statusRaw && statusRaw !== 'all' && statusRaw !== '全部') {
+        if (statusRaw === 'ok' || statusRaw === 'success') {
+          if (row.ok === false) return false;
+        } else if (statusRaw === 'err' || statusRaw === 'error' || statusRaw === 'failed') {
+          if (row.ok !== false) return false;
+        } else if (statusNum !== null) {
+          if (Number(row.status) !== statusNum) return false;
+        }
+      }
+      if (q) {
+        const hit = [row.account_label, row.account_id, row.model, row.api, row.error, row.status]
+          .some(v => v != null && String(v).toLowerCase().includes(q));
+        if (!hit) return false;
+      }
+      return true;
     };
   }
 
-  function logs(opts = {}) {
-    let rows = allEntries(opts.range || 'today');
-    if (opts.accountId) rows = rows.filter(r => r.account_id === opts.accountId);
-    return rows.reverse().slice(0, +(opts.limit || 100));
+  function rangeDays(range) {
+    const now = Date.now();
+    const days = new Set();
+    const add = ts => days.add(path.basename(dayFile(dir, ts), '.jsonl'));
+    if (range === 'today') add(now);
+    else if (range === 'yesterday') add(now - DAY);
+    else if (range === '7d') { for (let i = 0; i < 7; i++) add(now - i * DAY); }
+    else for (const day of byDay.keys()) days.add(day);
+    return [...days].sort();
   }
 
-  return { record, summary, logs, beginTurn, prefixOf, mode, ttl, dir };
+  function summary(range = 'today', filter = {}) {
+    const days = rangeDays(range);
+    const total = new Agg(), hours = new Map(), accounts = new Map(), models = new Map(), cells = [], recent = [];
+    const byAccount = !!filter.accountId, byModel = !!filter.model, filtered = byAccount || byModel;
+    const mergeHours = map => {
+      for (const [hk, h] of map) {
+        const t = hours.get(hk) || { hour: hk, requests: 0, input_tokens: 0, output_tokens: 0, cached_tokens: 0 };
+        t.requests += h.requests; t.input_tokens += h.input_tokens; t.output_tokens += h.output_tokens; t.cached_tokens += h.cached_tokens;
+        hours.set(hk, t);
+      }
+    };
+    for (const day of days) {
+      const d = byDay.get(day);
+      if (!d) continue;
+      if (!filtered) { total.merge(d.total); mergeHours(d.hours); }
+      for (const [ak, mset] of d.cells) {
+        if (byAccount && ak !== filter.accountId) continue;
+        for (const [mk, c] of mset) {
+          if (byModel && mk !== filter.model) continue;
+          if (filtered) { total.merge(c.agg); mergeHours(c.hours); }
+          cells.push([ak, mk, c]);
+        }
+      }
+    }
+    for (const [ak, mk, c] of cells) {
+      const a = accounts.get(ak) || accounts.set(ak, { account_id: ak, account_label: c.label, agg: new Agg() }).get(ak);
+      a.agg.merge(c.agg);
+      const m = models.get(mk) || models.set(mk, new Agg()).get(mk);
+      m.merge(c.agg);
+      if (filtered) recent.push(...c.recent);
+    }
+    if (!filtered) for (const day of days) { const r = byDay.get(day)?.recent; if (r) recent.push(...r); }
+    recent.sort((a, b) => a.ts - b.ts);
+
+    const byAccountRows = [...accounts.values()].map(a => ({
+      account_id: a.account_id, account_label: a.account_label, requests: a.agg.requests, ok_requests: a.agg.ok,
+      input_tokens: a.agg.input, output_tokens: a.agg.output, cached_tokens: a.agg.cached, new_input_tokens: a.agg.newInput, cache_hits: a.agg.hits,
+    }));
+    for (const a of byAccountRows) {
+      a.total_tokens = a.input_tokens + a.output_tokens;
+      a.cache_hit_rate = a.input_tokens ? a.cached_tokens / a.input_tokens : 0;
+    }
+    const byModelRows = [...models.entries()].map(([model, m]) => ({ model, requests: m.requests, input_tokens: m.input, output_tokens: m.output, total_tokens: m.input + m.output }));
+    const totalTokens = total.input + total.output;
+    const rawPrice = filter.pricePerMillionTokens ?? filter.price_per_million_tokens
+      ?? (getPricePerMillionTokens ? getPricePerMillionTokens() : defaultPricePerMillionTokens);
+    const price = Number(rawPrice);
+    const cost = Number.isFinite(price) && price > 0
+      ? +(((totalTokens / 1_000_000) * price).toFixed(6))
+      : null;
+
+    return {
+      range, from: total.requests ? total.from : null, to: total.requests ? total.to : null,
+      total_requests: total.requests, ok_requests: total.ok,
+      total_input_tokens: total.input, total_output_tokens: total.output, total_tokens: totalTokens,
+      new_input_tokens: total.newInput, cached_tokens: total.cached,
+      cache_hit_rate: total.input ? total.cached / total.input : 0,
+      cache_hit_requests: total.hits,
+      cache_hit_request_rate: total.requests ? total.hits / total.requests : 0,
+      avg_latency_ms: total.requests ? Math.round(total.latencySum / total.requests) : 0,
+      // ---- 真实输出速度（正文 token ÷ 真正在写正文的时间）----
+      avg_tps: total.tpsN ? +(total.tpsSum / total.tpsN).toFixed(1) : 0,
+      avg_tps_weighted: total.writeMsSum > 0 ? +((total.textTokSum / (total.writeMsSum / 1000)).toFixed(1)) : 0,
+      avg_think_ms: total.ok ? Math.round(total.thinkMsSum / total.ok) : 0,
+      avg_idle_ms: total.idleN ? Math.round(total.idleMsSum / total.idleN) : 0,
+      cost, estimated: true, cache_mode: mode, cache_ttl_ms: ttl,
+      hourly: [...hours.values()].sort((a, b) => a.hour.localeCompare(b.hour)),
+      by_account: byAccountRows.sort((a, b) => b.total_tokens - a.total_tokens),
+      by_model: byModelRows.sort((a, b) => b.total_tokens - a.total_tokens),
+      logs: recent.slice(-RECENT_MAX).reverse(),
+    };
+  }
+
+  function logs(query = {}) {
+    const offset = Math.max(0, Math.floor(Number(query.offset) || 0));
+    const rawLimit = query.limit === undefined || query.limit === null || query.limit === '' ? 100 : Number(query.limit);
+    const limit = Number.isFinite(rawLimit) ? Math.max(0, Math.floor(rawLimit)) : 100;
+    if (limit === 0) return [];
+    const need = offset + limit;
+    const files = rangeFilesDesc(query.range || 'today');
+    const matches = buildLogFilter(query);
+    const collected = [];
+
+    for (const file of files) {
+      if (collected.length >= need) break;
+      forEachLineReverse(
+        file,
+        line => {
+          let row;
+          try { row = JSON.parse(line); } catch { return; }
+          if (row && matches(row)) collected.push(row);
+        },
+        () => collected.length >= need
+      );
+    }
+
+    collected.sort((a, b) => (b.ts || 0) - (a.ts || 0));
+    return collected.slice(offset, offset + limit);
+  }
+
+  setInterval(purgeExpired, DAY).unref();
+  setInterval(cleanupExpired, 60_000).unref();
+  return { record, summary, logs, beginTurn, prefixOf, mode, ttl, dir, retentionDays };
 }
