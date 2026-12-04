@@ -52,6 +52,18 @@ export function unescapeArg(val) {
   return unescaped;
 }
 
+function unescapePreservingWhitespace(val) {
+  if (typeof val !== 'string') return val;
+  const unescaped = unescapeXml(val);
+  try {
+    const parsed = JSON.parse(unescaped.trim());
+    if (typeof parsed === 'number' || typeof parsed === 'boolean' || Array.isArray(parsed) || (parsed && typeof parsed === 'object')) {
+      return parsed;
+    }
+  } catch {}
+  return unescaped;
+}
+
 /**
  * 扫描 Markdown 代码围栏（```...```）区间，返回 [startOffset, endOffset] 数组
  * @param {string} text
@@ -248,6 +260,61 @@ function normalizeJsonToolCallItem(item, allowedSet) {
   };
 }
 
+function extractJsonToolCallsFromSlice(slice, allowedSet, fenceRanges = []) {
+  const calls = [];
+  let firstMatchIdx = -1;
+  const jsonStartRe = /(?:\[\s*(?=\{\s*"(?:name|tool|type|function|id)"\s*:)|\{\s*"(?:name|tool|tool_calls|type|function)"\s*:)/g;
+  let jm;
+  while ((jm = jsonStartRe.exec(slice)) !== null) {
+    if (isOffsetInRanges(jm.index, fenceRanges)) continue;
+    const scanned = scanBalancedJson(slice, jm.index);
+    if (!scanned) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(scanned.raw);
+    } catch {
+      continue;
+    }
+
+    // Advance past valid top-level JSON structures so rejected arrays or ordinary
+    // nested objects are never partially matched inside.
+    jsonStartRe.lastIndex = scanned.endIndex;
+
+    let rawItems = null;
+    if (Array.isArray(parsed)) {
+      if (parsed.length > 0) rawItems = parsed;
+    } else if (isPlainObject(parsed)) {
+      if (
+        Array.isArray(parsed.tool_calls) &&
+        parsed.tool_calls.length > 0 &&
+        Object.keys(parsed).every((k) => k === 'tool_calls' || k === 'type' || k === 'role')
+      ) {
+        rawItems = parsed.tool_calls;
+      } else {
+        rawItems = [parsed];
+      }
+    }
+    if (!rawItems) continue;
+
+    const normalized = [];
+    let allValid = true;
+    for (const item of rawItems) {
+      const call = normalizeJsonToolCallItem(item, allowedSet);
+      if (!call) {
+        allValid = false;
+        break;
+      }
+      normalized.push(call);
+    }
+    if (!allValid || normalized.length === 0) continue;
+
+    if (firstMatchIdx === -1) firstMatchIdx = jm.index;
+    calls.push(...normalized);
+    jsonStartRe.lastIndex = scanned.endIndex;
+  }
+  return { firstMatchIdx, toolCalls: calls };
+}
+
 /**
  * 快速探测文本中是否包含伪工具调用的触发标记，用于流式输出时暂停吐字并进入缓冲模式
  * 自动忽略完整闭合的 Markdown 代码围栏内部示例
@@ -256,7 +323,7 @@ function normalizeJsonToolCallItem(item, allowedSet) {
  */
 export function findToolCallTrigger(text) {
   if (!text || typeof text !== 'string') return -1;
-  const triggerRe = /(?:\[TOOL_CALL|<function_calls|<(?:invoke|function_call|function)\b|(?:\[\s*)?\{\s*"(?:name|tool|tool_calls|function)"\s*:|(?:\[\s*)?\{\s*"type"\s*:\s*"(?:function|tool_use)"\b)/gi;
+  const triggerRe = /(?:\[TOOL_CALL|<function_calls|<(?:invoke|function_call|function|tool_call|arg_value)\b|(?:\[\s*)?\{\s*"(?:name|tool|tool_calls|function)"\s*:|(?:\[\s*)?\{\s*"type"\s*:\s*"(?:function|tool_use)"\b)/gi;
   const fenceRanges = getCodeFenceRanges(text, { includeUnclosed: false });
   if (fenceRanges.length === 0) {
     const match = triggerRe.exec(text);
@@ -375,6 +442,85 @@ export function extractPseudoToolCalls(fullText, declaredToolNames = null) {
     });
   }
 
+  // 1b. 匹配 <tool_call>...</tool_call>（支持 <arg_key>/<arg_value> 键值形式、XML 包装 JSON 以及 <parameter> 形式）
+  if (toolCalls.length === 0) {
+    const toolCallStartRe = /<tool_call\b([^>]*?)>/gi;
+    const tcMatches = [];
+    let tcm;
+    while ((tcm = toolCallStartRe.exec(fullText)) !== null) {
+      if (isOffsetInRanges(tcm.index, fenceRanges)) continue;
+      tcMatches.push({
+        attrs: tcm[1],
+        startIndex: tcm.index,
+        bodyStart: tcm.index + tcm[0].length,
+      });
+    }
+
+    for (let i = 0; i < tcMatches.length; i++) {
+      const tc = tcMatches[i];
+      const nextStart = (i + 1 < tcMatches.length) ? tcMatches[i + 1].startIndex : fullText.length;
+      const rawSlice = fullText.slice(tc.bodyStart, nextStart);
+      const closeMatch = /<\/tool_call>/i.exec(rawSlice);
+      const body = closeMatch ? rawSlice.slice(0, closeMatch.index) : rawSlice;
+
+      // 1b-a. 若 <tool_call>（或外层 <arg_value>）内直接包裹了 JSON 工具调用
+      if (!/<arg_key\b/i.test(body)) {
+        let jsonCandidate = body.trim();
+        const outerArgMatch = /^<arg_value\b[^>]*>([\s\S]*?)(?:<\/arg_value>|$)/i.exec(jsonCandidate);
+        if (outerArgMatch) jsonCandidate = outerArgMatch[1].trim();
+        if (jsonCandidate.startsWith('{') || jsonCandidate.startsWith('[')) {
+          const extractedJson = extractJsonToolCallsFromSlice(jsonCandidate, allowedSet);
+          if (extractedJson.toolCalls.length > 0) {
+            if (tc.startIndex < firstCallIdx) firstCallIdx = tc.startIndex;
+            toolCalls.push(...extractedJson.toolCalls);
+            continue;
+          }
+        }
+      }
+
+      // 1b-b. XML <arg_key>/<arg_value> 或 <parameter> 形式
+      const attrNameMatch = /\bname=["']?([a-zA-Z0-9_\-\.:]+)["']?/i.exec(tc.attrs);
+      const tagNameMatch = !attrNameMatch ? /^\s*<(tool_name|name)>([^<]+)<\/\1>/i.exec(body) : null;
+      const bareNameMatch = (!attrNameMatch && !tagNameMatch)
+        ? /^\s*([a-zA-Z0-9_\-\.:]{1,128})(?=\s*(?:<|$))/i.exec(body)
+        : null;
+      const rawName = attrNameMatch?.[1] || tagNameMatch?.[2] || bareNameMatch?.[1];
+      const resolvedName = resolveAllowedJsonToolName(rawName, allowedSet);
+      if (!resolvedName) continue;
+
+      const idMatch = /\bid=["']?([a-zA-Z0-9_\-\.]+)["']?/i.exec(tc.attrs);
+      const args = {};
+      const argPairRe = /<arg_key\b[^>]*>([\s\S]*?)<\/arg_key>\s*<arg_value\b[^>]*>([\s\S]*?)(?:<\/arg_value>|(?=<arg_key\b)|$)/gi;
+      let apm;
+      let hasArgPairs = false;
+      while ((apm = argPairRe.exec(body)) !== null) {
+        const k = unescapeXml(apm[1]).trim();
+        if (!k) continue;
+        hasArgPairs = true;
+        args[k] = unescapePreservingWhitespace(apm[2]);
+      }
+      if (!hasArgPairs) {
+        const paramRegex = /<(?:parameter|param|arg)\b([^>]*?)(?:\/>|>([\s\S]*?)(?:<\/(?:parameter|param|arg)>|(?=<(?:parameter|param|arg)\b)|$))/gi;
+        let pm;
+        while ((pm = paramRegex.exec(body)) !== null) {
+          const pNameMatch = /\bname=["']?([a-zA-Z0-9_\-\.]+)["']?/i.exec(pm[1]);
+          if (!pNameMatch) continue;
+          args[pNameMatch[1]] = pm[2] !== undefined ? unescapeArg(pm[2]) : '';
+        }
+      }
+
+      if (tc.startIndex < firstCallIdx) firstCallIdx = tc.startIndex;
+      toolCalls.push({
+        id: idMatch?.[1] || ('call_' + randomUUID().replace(/-/g, '').slice(0, 9)),
+        type: 'function',
+        function: {
+          name: resolvedName,
+          arguments: JSON.stringify(args),
+        },
+      });
+    }
+  }
+
   // 2. 匹配 [TOOL_CALL <name> ...] 标记
   if (toolCalls.length === 0) {
     const markerRegex = /\[TOOL_CALL(?::|\s+)?([a-zA-Z0-9_\-\.]+)(?:\s+id=([a-zA-Z0-9_\-\.]+))?\s*\]/g;
@@ -441,54 +587,19 @@ export function extractPseudoToolCalls(fullText, declaredToolNames = null) {
 
   // 3. 匹配纯文本 JSON 工具调用数组或对象 (如 [{"name":"multi_agent_v1__spawn_agent","arguments":{...}}])
   if (toolCalls.length === 0) {
-    const jsonStartRe = /(?:\[\s*(?=\{\s*"(?:name|tool|type|function|id)"\s*:)|\{\s*"(?:name|tool|tool_calls|type|function)"\s*:)/g;
-    let jm;
-    while ((jm = jsonStartRe.exec(fullText)) !== null) {
-      if (isOffsetInRanges(jm.index, fenceRanges)) continue;
-      const scanned = scanBalancedJson(fullText, jm.index);
-      if (!scanned) continue;
-      let parsed;
-      try {
-        parsed = JSON.parse(scanned.raw);
-      } catch {
-        continue;
+    const extractedJson = extractJsonToolCallsFromSlice(fullText, allowedSet, fenceRanges);
+    if (extractedJson.toolCalls.length > 0) {
+      let effectiveStart = extractedJson.firstMatchIdx;
+      while (effectiveStart > 0) {
+        const before = fullText.slice(0, effectiveStart);
+        const wrapMatch = /(?:<tool_call\b[^>]*>|<arg_value\b[^>]*>)\s*$/i.exec(before);
+        if (!wrapMatch) break;
+        const wrapIdx = wrapMatch.index;
+        if (isOffsetInRanges(wrapIdx, fenceRanges)) break;
+        effectiveStart = wrapIdx;
       }
-
-      // Advance past valid top-level JSON structures so rejected arrays or ordinary
-      // nested objects are never partially matched inside.
-      jsonStartRe.lastIndex = scanned.endIndex;
-
-      let rawItems = null;
-      if (Array.isArray(parsed)) {
-        if (parsed.length > 0) rawItems = parsed;
-      } else if (isPlainObject(parsed)) {
-        if (
-          Array.isArray(parsed.tool_calls) &&
-          parsed.tool_calls.length > 0 &&
-          Object.keys(parsed).every((k) => k === 'tool_calls' || k === 'type' || k === 'role')
-        ) {
-          rawItems = parsed.tool_calls;
-        } else {
-          rawItems = [parsed];
-        }
-      }
-      if (!rawItems) continue;
-
-      const normalized = [];
-      let allValid = true;
-      for (const item of rawItems) {
-        const call = normalizeJsonToolCallItem(item, allowedSet);
-        if (!call) {
-          allValid = false;
-          break;
-        }
-        normalized.push(call);
-      }
-      if (!allValid || normalized.length === 0) continue;
-
-      if (jm.index < firstCallIdx) firstCallIdx = jm.index;
-      toolCalls.push(...normalized);
-      jsonStartRe.lastIndex = scanned.endIndex;
+      if (effectiveStart < firstCallIdx) firstCallIdx = effectiveStart;
+      toolCalls.push(...extractedJson.toolCalls);
     }
   }
 

@@ -12,7 +12,7 @@
 import http from 'node:http';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { extractPseudoToolCalls, findToolCallTrigger } from './pseudo-tools.mjs';
+import { extractPseudoToolCalls, findToolCallTrigger, isInsideCodeFence } from './pseudo-tools.mjs';
 import { classify, webHeaders } from './claude-web-client.mjs';
 import { DEFAULT_BASE, DEFAULT_UA } from './accounts.mjs';
 import { wrapRunWithHostedTools } from './tool-loop.mjs';
@@ -2010,13 +2010,16 @@ export async function handleInference(req, res, url, body = null, ctx = null, co
         const heartbeatFn = chatProtocol.heartbeat || srv.heartbeat;
         const stopHeartbeat = heartbeatFn ? heartbeatFn(res, 'anthropic') : () => {};
         const summaryBlocks = new Set();
+        const blockIndexMap = new Map();
         const declaredToolNames = (run.upBody?.tools || []).map(t => t?.name).filter(Boolean);
-        let hasNativeTool = false;
+        let hasExtractedTools = false;
         let nextBlockIndex = 0;
         let text = null;
         let terminalDelta;
         let stopped = false;
-        const safeWindow = 25;
+        const safeWindow = 36;
+
+        const mapIdx = (rawIdx) => (typeof rawIdx === 'number' && blockIndexMap.has(rawIdx) ? blockIndexMap.get(rawIdx) : rawIdx);
 
         const writeText = async (value, limit = value.length) => {
           if (limit <= text.sent) return;
@@ -2026,12 +2029,13 @@ export async function handleInference(req, res, url, body = null, ctx = null, co
         };
         const flushText = async (allowFallback = false) => {
           if (!text) return false;
-          const extracted = allowFallback && text.closed && text.trigger !== -1 && !hasNativeTool
+          const extracted = allowFallback && text.trigger !== -1 && declaredToolNames.length
             ? extractPseudoToolCalls(text.value, declaredToolNames) : null;
           await writeText(extracted?.toolCalls.length ? extracted.cleanText : text.value);
-          if (text.closed) await send({ type: 'content_block_stop', index: text.index });
+          await send({ type: 'content_block_stop', index: text.index });
           text = null;
           for (const tc of extracted?.toolCalls || []) {
+            hasExtractedTools = true;
             const index = nextBlockIndex++;
             await send({ type: 'content_block_start', index,
               content_block: { type: 'tool_use', id: tc.id, name: tc.function.name, input: {} } });
@@ -2043,11 +2047,22 @@ export async function handleInference(req, res, url, body = null, ctx = null, co
         };
         const appendText = async value => {
           if (text.trigger === -1) {
-            const from = Math.max(0, text.value.length - safeWindow);
+            const from = Math.max(text.ignoredTriggerUntil, text.value.length - safeWindow);
             text.value += value;
-            const trigger = findToolCallTrigger(text.value.slice(from));
-            if (trigger !== -1) text.trigger = from + trigger;
-            await writeText(text.value, text.trigger === -1 ? text.value.length - safeWindow : text.trigger);
+            let scanFrom = from;
+            while (scanFrom < text.value.length) {
+              const rel = findToolCallTrigger(text.value.slice(scanFrom));
+              if (rel === -1) break;
+              const absIdx = scanFrom + rel;
+              if (!isInsideCodeFence(text.value, absIdx)) {
+                text.trigger = absIdx;
+                break;
+              }
+              text.ignoredTriggerUntil = Math.max(text.ignoredTriggerUntil, absIdx + 1);
+              scanFrom = absIdx + 1;
+            }
+            const limit = text.trigger === -1 ? Math.max(0, text.value.length - safeWindow) : text.trigger;
+            await writeText(text.value, limit);
           } else {
             text.value += value;
           }
@@ -2058,36 +2073,48 @@ export async function handleInference(req, res, url, body = null, ctx = null, co
             if (stopped || ev.type === 'message_limit') continue;
             if (ev.type === 'content_block_start') {
               // A new block must not overtake buffered text or its stop event.
-              await flushText();
-              nextBlockIndex = Math.max(nextBlockIndex, ev.index + 1);
+              await flushText(true);
+              const outIdx = nextBlockIndex++;
+              if (typeof ev.index === 'number') blockIndexMap.set(ev.index, outIdx);
               const cb = ev.content_block || {};
-              if (cb.type === 'tool_use') hasNativeTool = true;
-              if (cb.type === 'text' && !hasNativeTool && declaredToolNames.length) {
-                text = { index: ev.index, value: '', sent: 0, trigger: -1, closed: false };
-                await send({ ...ev, content_block: { ...cb, text: '' } });
+              if (cb.type === 'text' && declaredToolNames.length && !ev[Symbol.for('cfp.unsupported_tool_meta')]) {
+                text = {
+                  upstreamIndex: ev.index, index: outIdx, value: '', sent: 0,
+                  trigger: -1, ignoredTriggerUntil: 0, closed: false,
+                };
+                await send({ ...ev, index: outIdx, content_block: { ...cb, text: '' } });
                 await appendText(cb.text || '');
                 continue;
               }
+              await send({ ...ev, index: outIdx });
+              continue;
             }
             if (ev.type === 'content_block_delta') {
+              const outIdx = mapIdx(ev.index);
               const d = ev.delta || {};
               if (d.type === 'thinking_summary_delta' || d.type === 'thinking_delta') {
                 const s = d.type === 'thinking_delta' ? (d.thinking || '') : (d.summary?.summary || '');
                 if (s) {
-                  await send({ type: 'content_block_delta', index: ev.index,
-                    delta: { type: 'thinking_delta', thinking: (summaryBlocks.has(ev.index) ? '\n' : '') + s } });
-                  summaryBlocks.add(ev.index);
+                  await send({ type: 'content_block_delta', index: outIdx,
+                    delta: { type: 'thinking_delta', thinking: (summaryBlocks.has(outIdx) ? '\n' : '') + s } });
+                  summaryBlocks.add(outIdx);
                 }
                 continue;
               }
-              if (d.type === 'text_delta' && text?.index === ev.index) {
+              if (d.type === 'text_delta' && text?.upstreamIndex === ev.index) {
                 await appendText(d.text || '');
                 continue;
               }
+              await send(typeof ev.index === 'number' ? { ...ev, index: outIdx } : ev);
+              continue;
             }
-            if (ev.type === 'content_block_stop' && text?.index === ev.index) {
-              text.closed = true;
-              if (text.trigger === -1) await flushText();
+            if (ev.type === 'content_block_stop') {
+              if (text?.upstreamIndex === ev.index) {
+                text.closed = true;
+                await flushText(true);
+                continue;
+              }
+              await send(typeof ev.index === 'number' ? { ...ev, index: mapIdx(ev.index) } : ev);
               continue;
             }
             if (ev.type === 'message_delta' && ev.delta?.stop_reason) {
@@ -2096,7 +2123,7 @@ export async function handleInference(req, res, url, body = null, ctx = null, co
             }
             if (ev.type === 'message_stop') {
               const fallback = await flushText(true);
-              if (fallback) {
+              if (fallback || hasExtractedTools) {
                 terminalDelta = { ...terminalDelta, type: 'message_delta',
                   delta: { ...terminalDelta?.delta, stop_reason: 'tool_use' } };
               }

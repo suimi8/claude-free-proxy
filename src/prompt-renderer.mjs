@@ -64,7 +64,7 @@ export function escapePromptMarkers(text) {
   if (!text || typeof text !== 'string') return text;
   return text
     .replace(/\[(SYSTEM|USER|ASSISTANT|TOOL_CALL|TOOL_RESULT)/gi, '[\u200B$1')
-    .replace(/<(\/?)(function_calls|function_call|invoke)\b/gi, '<$1\u200B$2');
+    .replace(/<(\/?)(function_calls|function_call|invoke|tool_call|arg_key|arg_value)\b/gi, '<$1\u200B$2');
 }
 
 /**
@@ -192,7 +192,7 @@ function buildToolCallingInstruction(body) {
     '[TOOL CALLING INSTRUCTION]\n' +
     '1. You are equipped with real tools via native tool_use. Invoke only the tools explicitly declared in the tools list.\n' +
     '2. The tags "[TOOL_CALL ...]" and "[TOOL_RESULT ...]" in previous messages are historical conversation transcription markers only.\n' +
-    '3. CRITICAL: When calling tools (including parallel tool calls), you MUST invoke native tool calls (tool_use). NEVER output literal "[TOOL_CALL ...]", "<function_calls>", "<invoke>", or raw JSON tool-call arrays/objects like [{"name":"...","arguments":{...}}] in your response content.\n' +
+    '3. CRITICAL: When calling tools (including parallel tool calls), you MUST invoke native tool calls (tool_use). NEVER output literal "[TOOL_CALL ...]", "<function_calls>", "<invoke>", "<tool_call>", "<arg_key>", "<arg_value>", or raw JSON tool-call arrays/objects like [{"name":"...","arguments":{...}}] in your response content.\n' +
     `4. Internal web/container sandbox tools (${absentSandbox.join(', ')}) do NOT exist in this session and MUST NEVER be called.${rule4Tail}\n` +
     rule5
   );
@@ -235,7 +235,7 @@ function buildToolTailReminder(body) {
     if (pairs.length) actionHint = ` Use ${pairs.join(', ')}.`;
   }
   const banClause = absentSandbox.length ? ` NEVER call ${absentSandbox.join('/')}.` : '';
-  return `[TOOL REMINDER] Invoke ONLY declared native tool_use (${shown.join(', ')}${more}).${banClause}${actionHint} Never output raw JSON tool-call text.`;
+  return `[TOOL REMINDER] Invoke ONLY declared native tool_use (${shown.join(', ')}${more}).${banClause}${actionHint} Never output raw JSON or <tool_call> XML tool-call text.`;
 }
 
 /**

@@ -182,14 +182,14 @@ export async function collect(events, ctx, declaredNames) {
     }
   }
 
-  // 兜底补救：如果模型在正文中输出了伪工具指令/XML调用且上游没出原生 tool_use，自动转换
-  if (toolCalls.length === 0 && text) {
+  // 兜底补救：如果模型在正文中输出了伪工具指令/XML或JSON调用，自动提取并追加到 toolCalls
+  if (text) {
     const extracted = extractPseudoToolCalls(text, declaredNames !== undefined ? declaredNames : declaredNamesOf(ctx?._tools));
     if (extracted.toolCalls.length > 0) {
       console.log(`[tool_fallback] (非流式) 拦截到模型正文输出伪工具/XML指令，已自动转换为 ${extracted.toolCalls.length} 个原生 tool_calls`);
       return {
         text: extracted.cleanText,
-        toolCalls: extracted.toolCalls,
+        toolCalls: [...toolCalls, ...extracted.toolCalls],
         stop: 'tool_use',
         model,
         id,
@@ -296,32 +296,39 @@ export async function streamToClient(res, run, model, chatId, includeUsage = fal
   };
   const chunk = async (delta, finish_reason = null) => await send([{ index: 0, delta, finish_reason }]);
   const slot = new Map();
+  let nextToolCallIndex = 0;
   let stop = null;
   let accumulatedText = '';
   let sentTextLength = 0;
   let ignoredTriggerUntil = 0;
   let pseudoToolMode = false;
   let finishedToolEmitted = false;
-  const SAFE_WINDOW = 25;
+  const SAFE_WINDOW = 36;
   // 仅当请求声明了同名工具时才把正文伪工具标记转成 tool_calls；run 不带 upBody 时不过滤
   const declaredNames = run?.upBody ? declaredNamesOf(run.upBody.tools) : null;
 
+  const resetTextSegment = () => {
+    accumulatedText = '';
+    sentTextLength = 0;
+    ignoredTriggerUntil = 0;
+    pseudoToolMode = false;
+  };
+
   const flushFallbackToolsIfNeeded = async () => {
-    if (aborted || slot.size > 0 || finishedToolEmitted) return;
+    if (aborted || !accumulatedText) return;
     if (pseudoToolMode || findToolCallTrigger(accumulatedText) !== -1) {
       const extracted = extractPseudoToolCalls(accumulatedText, declaredNames);
       if (extracted.toolCalls.length > 0) {
         console.log(`[tool_fallback] (流式) 拦截到模型输出伪工具/XML指令，已自动下发 ${extracted.toolCalls.length} 个原生 tool_calls 给客户端`);
         if (extracted.cleanText.length > sentTextLength) {
           await chunk({ content: extracted.cleanText.slice(sentTextLength) });
-          sentTextLength = extracted.cleanText.length;
         }
         for (let i = 0; i < extracted.toolCalls.length; i++) {
           if (aborted || res?.destroyed || res?.writableEnded) break;
           const tc = extracted.toolCalls[i];
           await chunk({
             tool_calls: [{
-              index: i,
+              index: nextToolCallIndex++,
               id: tc.id,
               type: 'function',
               function: {
@@ -333,13 +340,14 @@ export async function streamToClient(res, run, model, chatId, includeUsage = fal
         }
         finishedToolEmitted = true;
         stop = 'tool_use';
+        resetTextSegment();
         return;
       }
     }
     if (accumulatedText.length > sentTextLength) {
       await chunk({ content: accumulatedText.slice(sentTextLength) });
-      sentTextLength = accumulatedText.length;
     }
+    resetTextSegment();
   };
 
   try {
@@ -358,54 +366,46 @@ export async function streamToClient(res, run, model, chatId, includeUsage = fal
         if (!ok) { aborted = true; break; }
       }
       if (ev.type === 'content_block_start' && cb.type === 'tool_use') {
-        if (accumulatedText.length > sentTextLength) {
-          const ok = await chunk({ content: accumulatedText.slice(sentTextLength) });
-          if (!ok) { aborted = true; break; }
-          sentTextLength = accumulatedText.length;
-        }
-        slot.set(ev.index, { index: slot.size, id: cb.id, name: cb.name });
+        await flushFallbackToolsIfNeeded();
+        if (aborted || res?.destroyed || res?.writableEnded) break;
+        slot.set(ev.index, { index: nextToolCallIndex++, id: cb.id, name: cb.name });
       }
       if (ev.type === 'content_block_delta') {
         if (d.type === 'text_delta') {
           const piece = d.text || '';
           const from = Math.max(ignoredTriggerUntil, accumulatedText.length - SAFE_WINDOW);
           accumulatedText += piece;
-          if (slot.size === 0) {
-            if (pseudoToolMode) {
-              // 处于伪工具拦截状态，静默缓冲，不向客户端发 content
-            } else {
-              let toolIdx = -1;
-              let scanFrom = from;
-              while (scanFrom < accumulatedText.length) {
-                const rel = findToolCallTrigger(accumulatedText.slice(scanFrom));
-                if (rel === -1) break;
-                const absIdx = scanFrom + rel;
-                if (!isInsideCodeFence(accumulatedText, absIdx)) {
-                  toolIdx = absIdx;
-                  break;
-                }
-                ignoredTriggerUntil = Math.max(ignoredTriggerUntil, absIdx + 1);
-                scanFrom = absIdx + 1;
+          if (pseudoToolMode) {
+            // 处于伪工具拦截状态，静默缓冲，不向客户端发 content
+          } else {
+            let toolIdx = -1;
+            let scanFrom = from;
+            while (scanFrom < accumulatedText.length) {
+              const rel = findToolCallTrigger(accumulatedText.slice(scanFrom));
+              if (rel === -1) break;
+              const absIdx = scanFrom + rel;
+              if (!isInsideCodeFence(accumulatedText, absIdx)) {
+                toolIdx = absIdx;
+                break;
               }
-              if (toolIdx !== -1) {
-                pseudoToolMode = true;
-                if (toolIdx > sentTextLength) {
-                  const ok = await chunk({ content: accumulatedText.slice(sentTextLength, toolIdx) });
-                  if (!ok) { aborted = true; break; }
-                  sentTextLength = toolIdx;
-                }
-              } else {
-                const safeLen = Math.max(0, accumulatedText.length - SAFE_WINDOW);
-                if (safeLen > sentTextLength) {
-                  const ok = await chunk({ content: accumulatedText.slice(sentTextLength, safeLen) });
-                  if (!ok) { aborted = true; break; }
-                  sentTextLength = safeLen;
-                }
+              ignoredTriggerUntil = Math.max(ignoredTriggerUntil, absIdx + 1);
+              scanFrom = absIdx + 1;
+            }
+            if (toolIdx !== -1) {
+              pseudoToolMode = true;
+              if (toolIdx > sentTextLength) {
+                const ok = await chunk({ content: accumulatedText.slice(sentTextLength, toolIdx) });
+                if (!ok) { aborted = true; break; }
+                sentTextLength = toolIdx;
+              }
+            } else {
+              const safeLen = Math.max(0, accumulatedText.length - SAFE_WINDOW);
+              if (safeLen > sentTextLength) {
+                const ok = await chunk({ content: accumulatedText.slice(sentTextLength, safeLen) });
+                if (!ok) { aborted = true; break; }
+                sentTextLength = safeLen;
               }
             }
-          } else {
-            const ok = await chunk({ content: piece });
-            if (!ok) { aborted = true; break; }
           }
         } else if (d.type === 'input_json_delta') {
           // One complete call per chunk: a reader never sees a name without its arguments.

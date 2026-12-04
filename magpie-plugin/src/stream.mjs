@@ -10,7 +10,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { validatedEvents } from './events.mjs';
-import { extractPseudoToolCalls, findToolCallTrigger } from './pseudo-tools.mjs';
+import { extractPseudoToolCalls, findToolCallTrigger, isInsideCodeFence } from './pseudo-tools.mjs';
 import { optimizeContext } from './hosted/context-optimizer.mjs';
 import {
   collectImages, uploadImages, ensureOrg, createConversation, callCompletion, clientGoneError, noteUpstreamSuccess,
@@ -19,7 +19,7 @@ import {
   mapModel, buildUpstreamBody, estimateInputTokens, textOf,
 } from './protocol.mjs';
 
-const SAFE_WINDOW = 25;
+const SAFE_WINDOW = 36;
 
 /**
  * 单账号跑一次上游补全，返回 { events, ctx, upBody, model }
@@ -190,11 +190,14 @@ function estimateTokensOf(s) {
  */
 export async function* postProcessEvents(events, { declaredToolNames = [], modelName = 'claude', ctx = {}, signal = null } = {}) {
   const summaryBlocks = new Set();
-  let hasNativeTool = false;
+  const blockIndexMap = new Map();
+  let hasExtractedTools = false;
   let nextBlockIndex = 0;
   let text = null;
   let terminalDelta = null;
   let stopped = false;
+
+  const mapIdx = (rawIdx) => (typeof rawIdx === 'number' && blockIndexMap.has(rawIdx) ? blockIndexMap.get(rawIdx) : rawIdx);
 
   const writeText = async function* (value, limit = value.length) {
     if (limit <= text.sent) return;
@@ -207,12 +210,13 @@ export async function* postProcessEvents(events, { declaredToolNames = [], model
 
   const flushText = async function* (allowFallback = false) {
     if (!text) return false;
-    const extracted = allowFallback && text.closed && text.trigger !== -1 && !hasNativeTool
+    const extracted = allowFallback && text.trigger !== -1 && declaredToolNames.length
       ? extractPseudoToolCalls(text.value, declaredToolNames) : null;
     yield* writeText(extracted?.toolCalls.length ? extracted.cleanText : text.value);
-    if (text.closed) yield { type: 'content_block_stop', index: text.index };
+    yield { type: 'content_block_stop', index: text.index };
     text = null;
     for (const tc of extracted?.toolCalls || []) {
+      hasExtractedTools = true;
       const index = nextBlockIndex++;
       yield { type: 'content_block_start', index, content_block: { type: 'tool_use', id: tc.id, name: tc.function.name, input: {} } };
       yield { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: tc.function.arguments } };
@@ -223,11 +227,22 @@ export async function* postProcessEvents(events, { declaredToolNames = [], model
 
   const appendText = async function* (value) {
     if (text.trigger === -1) {
-      const from = Math.max(0, text.value.length - SAFE_WINDOW);
+      const from = Math.max(text.ignoredTriggerUntil, text.value.length - SAFE_WINDOW);
       text.value += value;
-      const trigger = findToolCallTrigger(text.value.slice(from));
-      if (trigger !== -1) text.trigger = from + trigger;
-      yield* writeText(text.value, text.trigger === -1 ? text.value.length - SAFE_WINDOW : text.trigger);
+      let scanFrom = from;
+      while (scanFrom < text.value.length) {
+        const rel = findToolCallTrigger(text.value.slice(scanFrom));
+        if (rel === -1) break;
+        const absIdx = scanFrom + rel;
+        if (!isInsideCodeFence(text.value, absIdx)) {
+          text.trigger = absIdx;
+          break;
+        }
+        text.ignoredTriggerUntil = Math.max(text.ignoredTriggerUntil, absIdx + 1);
+        scanFrom = absIdx + 1;
+      }
+      const limit = text.trigger === -1 ? Math.max(0, text.value.length - SAFE_WINDOW) : text.trigger;
+      yield* writeText(text.value, limit);
     } else {
       text.value += value;
     }
@@ -256,38 +271,50 @@ export async function* postProcessEvents(events, { declaredToolNames = [], model
         continue;
       }
       if (ev.type === 'content_block_start') {
-        yield* flushText();
-        nextBlockIndex = Math.max(nextBlockIndex, ev.index + 1);
+        yield* flushText(true);
+        const outIdx = nextBlockIndex++;
+        if (typeof ev.index === 'number') blockIndexMap.set(ev.index, outIdx);
         const cb = ev.content_block || {};
-        if (cb.type === 'tool_use') hasNativeTool = true;
-        if (cb.type === 'text' && !hasNativeTool && declaredToolNames.length && !ev[Symbol.for('cfp.unsupported_tool_meta')]) {
-          text = { index: ev.index, value: '', sent: 0, trigger: -1, closed: false };
-          yield { ...ev, content_block: { ...cb, text: '' } };
+        if (cb.type === 'text' && declaredToolNames.length && !ev[Symbol.for('cfp.unsupported_tool_meta')]) {
+          text = {
+            upstreamIndex: ev.index, index: outIdx, value: '', sent: 0,
+            trigger: -1, ignoredTriggerUntil: 0, closed: false,
+          };
+          yield { ...ev, index: outIdx, content_block: { ...cb, text: '' } };
           yield* appendText(cb.text || '');
           continue;
         }
+        yield { ...ev, index: outIdx };
+        continue;
       }
       if (ev.type === 'content_block_delta') {
+        const outIdx = mapIdx(ev.index);
         const d = ev.delta || {};
         if (d.type === 'thinking_summary_delta' || d.type === 'thinking_delta') {
           const s = d.type === 'thinking_delta' ? (d.thinking || '') : (d.summary?.summary || '');
           if (s) {
             yield {
-              type: 'content_block_delta', index: ev.index,
-              delta: { type: 'thinking_delta', thinking: (summaryBlocks.has(ev.index) ? '\n' : '') + s },
+              type: 'content_block_delta', index: outIdx,
+              delta: { type: 'thinking_delta', thinking: (summaryBlocks.has(outIdx) ? '\n' : '') + s },
             };
-            summaryBlocks.add(ev.index);
+            summaryBlocks.add(outIdx);
           }
           continue;
         }
-        if (d.type === 'text_delta' && text?.index === ev.index) {
+        if (d.type === 'text_delta' && text?.upstreamIndex === ev.index) {
           yield* appendText(d.text || '');
           continue;
         }
+        yield typeof ev.index === 'number' ? { ...ev, index: outIdx } : ev;
+        continue;
       }
-      if (ev.type === 'content_block_stop' && text?.index === ev.index) {
-        text.closed = true;
-        if (text.trigger === -1) yield* flushText();
+      if (ev.type === 'content_block_stop') {
+        if (text?.upstreamIndex === ev.index) {
+          text.closed = true;
+          yield* flushText(true);
+          continue;
+        }
+        yield typeof ev.index === 'number' ? { ...ev, index: mapIdx(ev.index) } : ev;
         continue;
       }
       if (ev.type === 'message_delta' && ev.delta?.stop_reason) {
@@ -296,7 +323,7 @@ export async function* postProcessEvents(events, { declaredToolNames = [], model
       }
       if (ev.type === 'message_stop') {
         const fallback = yield* flushText(true);
-        if (fallback) {
+        if (fallback || hasExtractedTools) {
           terminalDelta = {
             ...(terminalDelta || {}),
             type: 'message_delta',
