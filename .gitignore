@@ -2,7 +2,6 @@
 *
 !/config/
 !/src/
-!/tests/
 !/tools/
 !/web/
 !/.dockerignore
@@ -24,13 +23,8 @@
 !/start.sh
 !/tools/*.mjs
 !/tools/*.ps1
-!/tests/run.mjs
-!/tests/*.test.mjs
-!/tests/fixtures/
-!/tests/fixtures/*.mjs
-!/tests/manual/
-!/tests/manual/*.mjs
 !/web/**
 !/magpie-plugin/
 !/magpie-plugin/**
-/magpie-plugin/test/.tmp-*
+/magpie-plugin/test/
+/magpie-plugin/test/**
