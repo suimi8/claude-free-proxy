@@ -2142,6 +2142,7 @@ export async function handleInference(req, res, url, body = null, ctx = null, co
           }
           run.release(false, e.message);
           if (e.kind !== 'client_gone' && !res.destroyed && !res.writableEnded) {
+            console.warn(`[gateway] Messages mid-stream error: status=${errStatus} code=${e.code || e.kind || ''} msg=${String(e.message || e).slice(0, 300)}`);
             try {
               const type = errStatus === 429 ? 'rate_limit_error' : 'api_error';
               await send({ type: 'error', error: { type, message: e.message } });

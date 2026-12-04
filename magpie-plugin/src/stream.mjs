@@ -354,7 +354,7 @@ export async function* postProcessEvents(events, { declaredToolNames = [], model
   }
 }
 
-function isSubstantiveEvent(ev, { commitOnThinking = true } = {}) {
+function isSubstantiveEvent(ev, { commitOnThinking = false } = {}) {
   if (!ev || typeof ev !== 'object') return false;
   if (ev.type === 'content_block_delta') {
     const d = ev.delta || {};
@@ -375,7 +375,7 @@ function isSubstantiveEvent(ev, { commitOnThinking = true } = {}) {
  * 调用方把 error 抛出去让 magpie 换账号 failover，客户端不会看到半截响应。
  * ping 心跳等非实质事件随缓冲一起提交；若流以零事件结束则返回 502。
  */
-export async function openCommittedStream(events, { maxBuffered = 2000, commitOnThinking = true } = {}) {
+export async function openCommittedStream(events, { maxBuffered = 8192, commitOnThinking = false } = {}) {
   const it = events[Symbol.asyncIterator]();
   const pending = [];
   let sawSubstantive = false;
@@ -461,6 +461,7 @@ export function sseResponse(events, { signal = null, heartbeatMs = 8000 } = {}) 
         }
         if (!stopped && !closed()) {
           // 上游异常中断时补一个 error 事件，保证客户端不悬挂
+          console.warn('[stream] mid-response stream ended without message_stop');
           controller.enqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({
             type: 'error',
             error: { type: 'api_error', message: 'upstream stream interrupted; response may be incomplete' },
@@ -468,6 +469,7 @@ export function sseResponse(events, { signal = null, heartbeatMs = 8000 } = {}) 
         }
       } catch (e) {
         if (e?.kind !== 'client_gone' && e?.name !== 'AbortError' && !closed()) {
+          console.warn(`[stream] mid-response error: status=${e?.status || 502} kind=${e?.kind || 'unknown'} code=${e?.code || ''} msg=${String(e?.message || e).slice(0, 300)}`);
           try {
             const type = e?.status === 429 || e?.kind === 'rate_limit' ? 'rate_limit_error' : 'api_error';
             const message = String(e?.message || e).slice(0, 500);

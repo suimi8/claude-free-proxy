@@ -29,6 +29,13 @@ const directHttpsAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 4000
 
 let _sysProxyCache = { at: 0, data: null };
 
+function tuneSocket(sock) {
+  try {
+    sock?.setKeepAlive?.(true, 15_000);
+    sock?.setNoDelay?.(true);
+  } catch {}
+}
+
 function formatProxyHost(host) {
   const h = String(host || '').trim();
   if (!h) return '';
@@ -462,6 +469,7 @@ async function connectHttpTunnel(proxyParsed, targetUrl, abortState) {
   const reader = createSocketReader(socket);
   try {
     await waitSocketConnect(socket, isTlsProxy, abortState);
+    tuneSocket(socket);
     const targetPort = Number(targetUrl.port) || (targetUrl.protocol === 'http:' ? 80 : 443);
     const targetHostHeader = targetUrl.hostname;
     const lines = [
@@ -491,6 +499,7 @@ async function connectHttpTunnel(proxyParsed, targetUrl, abortState) {
       servername: net.isIP(targetHostname) ? undefined : targetHostname,
     });
     abortState.trackSocket(tlsSocket);
+    tuneSocket(tlsSocket);
     return tlsSocket;
   } catch (err) {
     reader.cleanup();
@@ -508,6 +517,7 @@ async function connectSocks5Tunnel(proxyParsed, targetUrl, abortState) {
   const reader = createSocketReader(socket);
   try {
     await waitSocketConnect(socket, false, abortState);
+    tuneSocket(socket);
     const hasAuth = Boolean(proxyParsed.username || proxyParsed.password);
     socket.write(Buffer.from(hasAuth ? [0x05, 0x02, 0x00, 0x02] : [0x05, 0x01, 0x00]));
 
@@ -577,6 +587,7 @@ async function connectSocks5Tunnel(proxyParsed, targetUrl, abortState) {
         servername: ipKind ? undefined : targetHostname,
       });
       abortState.trackSocket(tlsSocket);
+      tuneSocket(tlsSocket);
       return tlsSocket;
     }
     return socket;
@@ -796,6 +807,7 @@ function requestOnce(url, options = {}) {
         const webStream = buildDecodedStream(res, responseHeaders, method, status);
         resolve(new Response(webStream, { status, headers: responseHeaders }));
       });
+      activeReq.on('socket', (s) => tuneSocket(s));
 
       activeReq.on('error', (e) => {
         failAll(e);

@@ -99,8 +99,8 @@ const DEFAULTS = {
   pruneMaxToolChars: 8000,
   pruneKeepRecentTools: 4,
   pruneMaxImages: 3,
-  // 首个 thinking 块到来时即提交 SSE 流；关闭后思考阶段失败仍可跨账号重试
-  commitOnThinking: true,
+  // 首个 thinking 块到来时即提交 SSE 流；默认关闭使思考阶段失败仍可跨账号重试
+  commitOnThinking: false,
   // Cloudflare challenge 连续触发阈值（达到后进入全池退避期）
   cfStormThreshold: 5,
   // 每个账号的并发上限（magpie.maxConcurrency 同义）
@@ -529,8 +529,8 @@ async function ClaudeFreeWebPlugin(input, options = {}) {
 
     // 预输出提交：首个实质输出之前失败 -> 转 error Response 给 magpie 换号 failover
     const state = await openCommittedStream(finalEvents, {
-      maxBuffered: 2000,
-      commitOnThinking: curOpts.commitOnThinking !== false,
+      maxBuffered: 8192,
+      commitOnThinking: curOpts.commitOnThinking === true,
     });
     if (!state.ok) {
       if (isAbortLike(state.error)) throw state.error;
@@ -600,10 +600,10 @@ async function ClaudeFreeWebPlugin(input, options = {}) {
           key: 'commitOnThinking',
           type: 'boolean',
           label: 'Commit SSE stream on thinking',
-          description: 'Treat the first thinking delta as committed output; disable to allow account failover if upstream fails during thinking.',
+          description: 'Treat the first thinking delta as committed output (disabled by default so thinking-phase stalls/drops return 502 and fail over to another account).',
           labels: { zh: '思考阶段即提交 SSE 流' },
-          descriptions: { zh: '首个 thinking 增量到达时即提交响应流；关闭后若在思考阶段失败仍可切换账号重试。' },
-          default: true,
+          descriptions: { zh: '默认关闭：思考阶段卡死或断流时返回 502 自动切换账号重试；开启后则在首个 thinking 增量到达时立即提交 SSE 流。' },
+          default: false,
         },
         {
           key: 'reuseConversation',

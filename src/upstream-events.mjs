@@ -490,7 +490,7 @@ function progressPhase(ev, current, toolPending) {
       const block = ev.content_block;
       if (toolPending || block?.type === 'tool_use') return 'tool';
       if (block?.type === 'thinking' || block?.type === 'redacted_thinking') return 'thinking';
-      if (block?.type === 'text' && !block.text && current === 'thinking') return 'thinking';
+      if (block?.type === 'text' && (!block.text || !String(block.text).trim()) && current === 'thinking') return 'thinking';
       return 'content';
     }
     case 'content_block_delta': {
@@ -498,7 +498,11 @@ function progressPhase(ev, current, toolPending) {
       if (toolPending || d?.type === 'input_json_delta') return 'tool';
       if (d?.type === 'thinking_delta') return d.thinking ? 'thinking' : null;
       if (d?.type === 'thinking_summary_delta') return d.summary?.summary ? 'thinking' : null;
-      if (d?.type === 'text_delta') return d.text ? 'content' : null;
+      if (d?.type === 'text_delta') {
+        if (!d.text) return null;
+        if (current === 'thinking' && !String(d.text).trim()) return 'thinking';
+        return 'content';
+      }
       return current;
     }
     default: return null; // metadata and keepalives do not extend either budget
