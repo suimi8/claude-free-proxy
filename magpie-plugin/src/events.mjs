@@ -21,6 +21,7 @@ const TOOL_DELTA_METADATA = new Set([
   'tool_name', 'function_name', 'sequence', 'offset',
 ]);
 const TOOL_UPDATE_DELTA = Symbol('tool_update_delta');
+const UNSUPPORTED_TOOL_META = Symbol.for('cfp.unsupported_tool_meta');
 const TOOL_UPDATE_FIELDS = new Set(['type', 'message', 'display_content', 'tool_use_id']);
 const UNSUPPORTED_TOOL_TEXT = '上游请求了本次请求未声明的工具；未执行该调用。';
 function valueShape(value, depth = 0) {
@@ -694,9 +695,10 @@ export async function* validatedEvents(stream, tools = [], options = {}) {
     }
     return ev;
   }
-  function downgradeAliasToUnsupported(t, reasonMsg) {
+  function downgradeAliasToUnsupported(t, reasonMsg, rawArgsStr = '') {
     console.warn(`[tool-guard] 沙箱工具参数无法映射: ${t.attempted} (${reasonMsg})`);
     t.unsupported = true;
+    t.rawArgsBuf = String(rawArgsStr || '').slice(0, 4000);
     t.parts = null;
     delete t.alias;
     delete t.rawStart;
@@ -705,7 +707,7 @@ export async function* validatedEvents(stream, tools = [], options = {}) {
     return false;
   }
   function finalizeAliasBlock(t) {
-    if (t.aliasCorrupt) return downgradeAliasToUnsupported(t, 'invalid tool delta');
+    if (t.aliasCorrupt) return downgradeAliasToUnsupported(t, 'invalid tool delta', t.parts?.join('') || '');
     const initial = t.rawStart.content_block.input;
     if (!t.parts.length && initial === undefined) {
       return downgradeAliasToUnsupported(t, 'missing tool arguments');
@@ -718,12 +720,12 @@ export async function* validatedEvents(stream, tools = [], options = {}) {
     try {
       rawValue = JSON.parse(rawArgsStr);
     } catch {
-      return downgradeAliasToUnsupported(t, 'incomplete tool arguments');
+      return downgradeAliasToUnsupported(t, 'incomplete tool arguments', rawArgsStr);
     }
     const mapped = translateSandboxToolCall(t.alias, rawValue, declared);
-    if (!mapped) return downgradeAliasToUnsupported(t, 'no schema-compatible declared target');
+    if (!mapped) return downgradeAliasToUnsupported(t, 'no schema-compatible declared target', rawArgsStr);
     const validationErr = validateToolArgsObject(mapped.args, mapped.schema);
-    if (validationErr) return downgradeAliasToUnsupported(t, validationErr);
+    if (validationErr) return downgradeAliasToUnsupported(t, validationErr, rawArgsStr);
     console.warn(`[tool-guard] 沙箱工具别名兼容转换: ${t.attempted} -> ${mapped.name}`);
     t.start = { ...t.rawStart, content_block: { ...t.rawStart.content_block, name: mapped.name } };
     t.args = JSON.stringify(mapped.args);
@@ -761,7 +763,17 @@ export async function* validatedEvents(stream, tools = [], options = {}) {
             : '。本次请求没有声明这个工具，请改用已声明的工具，不要重复调用';
           text = (entry.attempted ? `上游请求了本次请求未声明的工具「${entry.attempted}」；未执行该调用` : UNSUPPORTED_TOOL_TEXT.replace(/。$/, '')) + suffix;
         }
-        yield { type: 'content_block_start', index: entry.index, content_block: { type: 'text', text: '' } };
+        yield {
+          type: 'content_block_start',
+          index: entry.index,
+          content_block: { type: 'text', text: '' },
+          [UNSUPPORTED_TOOL_META]: {
+            attempted: entry.attempted || '',
+            suggestion: entry.suggestion || [],
+            rawArgs: entry.rawArgsBuf || '',
+            fallbackText: text,
+          },
+        };
         yield {
           type: 'content_block_delta',
           index: entry.index,
@@ -931,6 +943,9 @@ export async function* validatedEvents(stream, tools = [], options = {}) {
               unsupported: true, index: outIndex,
               attempted: typeof cb.name === 'string' ? cb.name.slice(0, 80) : '',
               suggestion: suggestTools(cb.name, declared),
+              rawArgsBuf: (cb.input && object(cb.input) && Object.keys(cb.input).length)
+                ? JSON.stringify(cb.input).slice(0, 4000)
+                : '',
             };
             (held ??= []).push(t);
             open.set(ev.index, t);
@@ -961,6 +976,9 @@ export async function* validatedEvents(stream, tools = [], options = {}) {
           if (t.unsupported) {
             argBytes += Buffer.byteLength(JSON.stringify(ev));
             if (argBytes > MAX_ARGS) throw bad('tool arguments too large');
+            if (d?.type === 'input_json_delta' && typeof d.partial_json === 'string' && t.rawArgsBuf.length < 4000) {
+              t.rawArgsBuf += d.partial_json.slice(0, 4000 - t.rawArgsBuf.length);
+            }
             continue;
           }
           if (t.alias) {

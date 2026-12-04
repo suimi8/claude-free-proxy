@@ -10,7 +10,9 @@
 
 const DEFAULT_MAX_STEPS = 8;
 const DEFAULT_MAX_SEARCH_ROUNDS = 4; // 每轮检索都是一次完整上游补全（成本高），默认只允许 4 轮；可用 HOSTED_MAX_SEARCH_ROUNDS 调整 // 仅含 tool_search 的轮次不消耗执行预算，单独限额防失控
+const DEFAULT_MAX_CORRECTION_RETRIES = 2; // 未声明沙箱工具被拦截后的透明自愈纠偏轮数上限
 const MAX_TOOL_RESULT_CHARS = 30000; // 单个工具结果回灌上限（MCP 侧已截到 20000，这里对其它来源与异常文本兜底）
+const UNSUPPORTED_TOOL_META = Symbol.for('cfp.unsupported_tool_meta');
 
 /**
  * 解析"正整数上限"类配置；NaN / 非数值 / 非正数一律回退默认值，
@@ -19,6 +21,57 @@ const MAX_TOOL_RESULT_CHARS = 30000; // 单个工具结果回灌上限（MCP 侧
 function positiveInt(value, fallback) {
   const n = typeof value === 'number' ? value : Number(value);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+
+function nonNegativeInt(value, fallback) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+}
+
+function declaredNamesForCorrection(currentBody, ctx) {
+  const raw = Array.isArray(ctx?._tools) && ctx._tools.length
+    ? ctx._tools
+    : (Array.isArray(currentBody?.tools) ? currentBody.tools : []);
+  const names = [];
+  const seen = new Set();
+  for (const t of raw) {
+    const n = String(t?.name || t?.function?.name || '').trim();
+    if (!n || seen.has(n)) continue;
+    seen.add(n);
+    names.push(n);
+    if (names.length >= 50) break;
+  }
+  return names;
+}
+
+function buildCorrectionPrompt(rejectedEntries, declaredNames) {
+  const declaredLower = new Set(declaredNames.map((n) => n.toLowerCase()));
+  const lines = rejectedEntries.map(({ meta }) => {
+    const parts = [`- Attempted: "${meta?.attempted || 'unknown'}"`];
+    const args = String(meta?.rawArgs || '').trim().slice(0, 1200);
+    if (args) parts.push(`Args: ${args}`);
+    if (meta?.suggestion?.length) parts.push(`Use declared alternative: ${meta.suggestion.join(', ')}`);
+    return parts.join(' | ');
+  });
+  const shellTool = declaredNames.find((n) => n.toLowerCase() === 'exec_command' || n.toLowerCase() === 'shell_command');
+  const codexHint = shellTool && !declaredLower.has('read') && !declaredLower.has('read_file')
+    ? `\n4. To read files or inspect directories, call "${shellTool}" (NEVER call "view" or "view_image" for text/code files).`
+    : '';
+  const listLine = declaredNames.length
+    ? `Declared tools available in this session: ${declaredNames.join(', ')}.`
+    : 'Call ONLY tools explicitly declared in the tools list.';
+  return (
+    '[TOOL CORRECTION NOTICE]\n' +
+    'Your previous tool call was REJECTED and NOT executed because the tool name is not declared in this session:\n' +
+    `${lines.join('\n')}\n` +
+    `${listLine}\n` +
+    'CRITICAL INSTRUCTION:\n' +
+    '1. Do NOT apologize, explain the error, or repeat your previous prose.\n' +
+    '2. Immediately emit a native tool_use calling ONLY a declared tool listed above with valid arguments.\n' +
+    '3. NEVER call "view", "str_replace", "create_file", "bash_tool", "present_files", or "repl". Never output raw JSON tool calls as plain text.' +
+    codexHint
+  );
 }
 
 /**
@@ -50,10 +103,16 @@ function clipToolResult(text) {
 export function wrapRunWithHostedTools(run, opts = {}) {
   const {
     rerun, execute, isHosted, body, ctx = {},
-    maxSteps = DEFAULT_MAX_STEPS, warn = () => {}, throwOnPreOutputRerunError = false,
+    maxSteps = DEFAULT_MAX_STEPS,
+    maxCorrectionRetries = DEFAULT_MAX_CORRECTION_RETRIES,
+    warn = () => {}, throwOnPreOutputRerunError = false,
   } = opts;
   const maxSearchRounds = positiveInt(process.env.HOSTED_MAX_SEARCH_ROUNDS, DEFAULT_MAX_SEARCH_ROUNDS);
   const stepsLimit = positiveInt(maxSteps, DEFAULT_MAX_STEPS);
+  const correctionLimit = nonNegativeInt(
+    opts.maxCorrectionRetries ?? process.env.TOOL_CORRECTION_MAX_RETRIES,
+    DEFAULT_MAX_CORRECTION_RETRIES,
+  );
   if (typeof rerun !== 'function' || typeof execute !== 'function' || typeof isHosted !== 'function' || !body) {
     return run;
   }
@@ -65,8 +124,10 @@ export function wrapRunWithHostedTools(run, opts = {}) {
     let current = run;
     let currentBody = body;
     let baseIndex = 0;
+    let sentMessageStart = false;
     let step = 0;
     let searchRounds = 0;
+    let correctionRetries = 0;
     let emittedClientContent = false;
 
     for (;;) {
@@ -74,15 +135,32 @@ export function wrapRunWithHostedTools(run, opts = {}) {
       let pendingDelta = null;
       let pendingStop = null;
       let maxIndex = -1;
+      let nextInTurn = 0;
       let iterText = '';
       let blockSeq = 0;
       const buffered = new Map(); // index -> { id, name, parts[], input, seq }
       const passthrough = new Map(); // index -> { id, name, parts[], input, seq }（透传给客户端的工具调用，续写时要写进 assistant 消息）
+      const clientIndexMap = new Map(); // upstream index -> client output index
+      const rejectedBlocks = new Map(); // upstream index -> { meta, events[] }
+
+      const flushRejected = function* () {
+        for (const entry of rejectedBlocks.values()) {
+          const outIdx = (nextInTurn++) + baseIndex;
+          for (const rev of entry.events) {
+            emittedClientContent = true;
+            yield { ...rev, index: outIdx };
+          }
+        }
+        rejectedBlocks.clear();
+      };
 
       for await (const ev of current.events()) {
         if (ev.type === 'ping') { yield ev; continue; }
         if (ev.type === 'message_start') {
-          if (baseIndex === 0) yield ev;
+          if (!sentMessageStart) {
+            sentMessageStart = true;
+            yield ev;
+          }
           continue;
         }
         if (ev.type === 'message_delta') { pendingDelta = ev; continue; }
@@ -92,6 +170,10 @@ export function wrapRunWithHostedTools(run, opts = {}) {
         if (idx != null && idx > maxIndex) maxIndex = idx;
 
         if (ev.type === 'content_block_start') {
+          if (ev[UNSUPPORTED_TOOL_META] && idx != null) {
+            rejectedBlocks.set(idx, { meta: ev[UNSUPPORTED_TOOL_META], events: [ev] });
+            continue;
+          }
           const cb = ev.content_block || {};
           if (cb.type === 'tool_use' && typeof cb.name === 'string' && isHosted(cb.name)) {
             buffered.set(idx, { id: cb.id, name: cb.name, parts: [], input: cb.input, seq: blockSeq++ });
@@ -100,12 +182,19 @@ export function wrapRunWithHostedTools(run, opts = {}) {
           if (cb.type === 'tool_use' && typeof cb.name === 'string' && idx != null) {
             passthrough.set(idx, { id: cb.id, name: cb.name, parts: [], input: cb.input, seq: blockSeq++ });
           }
+          const outIdx = idx == null ? ev.index : (nextInTurn++) + baseIndex;
+          if (idx != null) clientIndexMap.set(idx, outIdx);
           emittedClientContent = true;
-          yield { ...ev, index: idx == null ? ev.index : idx + baseIndex };
+          yield { ...ev, index: outIdx };
           continue;
         }
 
         if (ev.type === 'content_block_delta') {
+          const rej = idx != null ? rejectedBlocks.get(idx) : null;
+          if (rej) {
+            rej.events.push(ev);
+            continue;
+          }
           const buf = buffered.get(idx);
           if (buf) {
             const d = ev.delta || {};
@@ -120,23 +209,66 @@ export function wrapRunWithHostedTools(run, opts = {}) {
           const d = ev.delta || {};
           if (d.type === 'text_delta' && typeof d.text === 'string') iterText += d.text;
           emittedClientContent = true;
-          yield { ...ev, index: idx == null ? ev.index : idx + baseIndex };
+          const outIdx = idx != null && clientIndexMap.has(idx) ? clientIndexMap.get(idx) : (idx == null ? ev.index : idx + baseIndex);
+          yield { ...ev, index: outIdx };
           continue;
         }
 
         if (ev.type === 'content_block_stop') {
+          const rej = idx != null ? rejectedBlocks.get(idx) : null;
+          if (rej) {
+            rej.events.push(ev);
+            continue;
+          }
           if (buffered.has(idx)) continue;
           emittedClientContent = true;
-          yield { ...ev, index: idx == null ? ev.index : idx + baseIndex };
+          const outIdx = idx != null && clientIndexMap.has(idx) ? clientIndexMap.get(idx) : (idx == null ? ev.index : idx + baseIndex);
+          yield { ...ev, index: outIdx };
           continue;
         }
 
         yield ev;
       }
 
-      // 没有托管工具调用：正常收尾
+      // 没有托管工具调用：检查是否有可透明纠偏重跑的未声明工具块
       const calls = [...buffered.entries()].map(([idx, c]) => ({ idx, ...c }));
       if (!calls.length) {
+        if (rejectedBlocks.size > 0 && passthrough.size === 0 && correctionRetries < correctionLimit) {
+          correctionRetries += 1;
+          const rejEntries = [...rejectedBlocks.values()];
+          const attemptedNames = rejEntries.map((r) => r.meta?.attempted || 'unknown').join(', ');
+          warn(`[tool-correction] 拦截未声明工具 ${attemptedNames}，自动纠偏续写第 ${correctionRetries}/${correctionLimit} 轮...`);
+          const declaredNames = declaredNamesForCorrection(currentBody, ctx);
+          const correctionText = buildCorrectionPrompt(rejEntries, declaredNames);
+          const nextBody = {
+            ...currentBody,
+            messages: [
+              ...(currentBody.messages || []),
+              { role: 'assistant', content: iterText || '(attempted an undeclared tool call)' },
+              { role: 'user', content: correctionText },
+            ],
+          };
+          let next;
+          try {
+            next = await rerun(nextBody);
+          } catch (e) {
+            if (throwOnPreOutputRerunError && !emittedClientContent) throw e;
+            warn(`[tool-correction] 纠偏续写失败: ${String(e?.message || e).slice(0, 200)}`);
+            yield* flushRejected();
+            if (pendingDelta) yield pendingDelta;
+            if (pendingStop) yield pendingStop;
+            return;
+          }
+          baseIndex += nextInTurn;
+          rejectedBlocks.clear();
+          currentBody = nextBody;
+          if (current !== next) {
+            try { current.release?.(true); } catch { /* 释放失败不影响续写 */ }
+          }
+          active = current = next;
+          continue;
+        }
+        yield* flushRejected();
         if (pendingDelta) yield pendingDelta;
         if (pendingStop) yield pendingStop;
         return;

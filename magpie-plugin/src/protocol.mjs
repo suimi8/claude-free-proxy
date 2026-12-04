@@ -149,6 +149,10 @@ export function renderPrompt(body, opts = {}) {
   let prompt = '';
   if (systems.length) prompt += `[SYSTEM]\n${systems.join('\n\n')}\n\n`;
   prompt += parts.join('\n\n');
+  if (hasTools && parts.length > 0) {
+    const tailReminder = buildToolTailReminder(body);
+    if (tailReminder) prompt += `\n\n${tailReminder}`;
+  }
 
   if (prunedCount > 0 && savedChars > 0 && typeof opts.onPruned === 'function') {
     opts.onPruned({ prunedCount, savedChars });
@@ -291,6 +295,46 @@ function buildToolCallingInstruction(body) {
     `4. Internal web/container sandbox tools (${absentSandbox.join(', ')}) do NOT exist in this session and MUST NEVER be called.${rule4Tail}\n` +
     rule5
   );
+}
+
+function buildToolTailReminder(body) {
+  const declaredNames = extractDeclaredToolNames(body);
+  if (declaredNames.length === 0) return '';
+  const declaredLower = new Set(declaredNames.map((n) => n.toLowerCase()));
+  const findDeclared = (candidates) => {
+    for (const cand of candidates) {
+      const target = cand.toLowerCase();
+      const hit = declaredNames.find((n) => n.toLowerCase() === target);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const absentSandbox = WEB_SANDBOX_TOOL_NAMES
+    .filter((n) => !declaredLower.has(n))
+    .map((n) => `"${n}"`);
+  const shown = declaredNames.slice(0, 25);
+  const more = declaredNames.length > 25 ? `, ... (+${declaredNames.length - 25} more)` : '';
+  const shellName = findDeclared(['exec_command', 'shell_command']);
+  const editName = findDeclared(['apply_patch', 'Edit', 'edit_file']);
+  const isCodexShell = Boolean(shellName) && !declaredLower.has('read') && !declaredLower.has('read_file');
+
+  let actionHint = '';
+  if (isCodexShell) {
+    actionHint = ` To read files or inspect directories, call "${shellName}" (NEVER call "view" or "view_image" for text/code files); to edit files, use "${editName || shellName}".`;
+  } else {
+    const pairs = [];
+    const readTool = !declaredLower.has('view') ? findDeclared(['Read', 'read_file']) : null;
+    const editTool = !declaredLower.has('str_replace') ? findDeclared(['Edit', 'edit_file']) : null;
+    const writeTool = !declaredLower.has('create_file') ? findDeclared(['Write', 'write_file']) : null;
+    const bashTool = !declaredLower.has('bash_tool') ? findDeclared(['Bash', 'bash']) : null;
+    if (readTool) pairs.push(`"${readTool}" not "view"`);
+    if (editTool) pairs.push(`"${editTool}" not "str_replace"`);
+    if (writeTool) pairs.push(`"${writeTool}" not "create_file"`);
+    if (bashTool) pairs.push(`"${bashTool}" not "bash_tool"`);
+    if (pairs.length) actionHint = ` Use ${pairs.join(', ')}.`;
+  }
+  const banClause = absentSandbox.length ? ` NEVER call ${absentSandbox.join('/')}.` : '';
+  return `[TOOL REMINDER] Invoke ONLY declared native tool_use (${shown.join(', ')}${more}).${banClause}${actionHint} Never output raw JSON tool-call text.`;
 }
 
 /**

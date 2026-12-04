@@ -354,14 +354,16 @@ function resolveHostedMaxSteps() {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 6;
 }
 
-function wrapHostedRun(run, { hosted, body, model, g, req, ctx, runCompletionFn, audit = null }) {
-  if (!hosted?.enabled) return run;
+function wrapHostedRun(run, { hosted, body, model, g, req, ctx, runCompletionFn, audit = null, disableToolCorrection = false }) {
   try {
     // 客户端自己声明了同名工具时，该工具由客户端执行，代理不拦截
     const clientNames = CLIENT_TOOL_NAMES.get(body) || new Set(clientToolNamesOf(body));
+    const allowCorrection = clientNames.size > 0 && !disableToolCorrection;
+    if (!hosted?.enabled && !allowCorrection) return run;
     // 托管工具执行审计：执行前记一条 success，抛错时补记一条 failed
     const logOp = audit?.logOperation;
     const executeAudited = async (name, args, info) => {
+      if (!hosted?.enabled) return null;
       if (!logOp) return hosted.execute(name, args, info);
       let detail = '';
       try { detail = JSON.stringify(args || {}).slice(0, 200); } catch { detail = String(args).slice(0, 200); }
@@ -379,7 +381,8 @@ function wrapHostedRun(run, { hosted, body, model, g, req, ctx, runCompletionFn,
     return wrapRunWithHostedTools(run, {
       body, ctx,
       maxSteps: resolveHostedMaxSteps(),
-      isHosted: (name) => !clientNames.has(name) && hosted.isHosted(name),
+      maxCorrectionRetries: allowCorrection ? 2 : 0,
+      isHosted: (name) => Boolean(hosted?.enabled && !clientNames.has(name) && hosted.isHosted(name)),
       execute: executeAudited,
       rerun: (nextBody) => runCompletionFn(nextBody, model, g.signal, req, ctx),
       warn: (msg) => console.warn(msg),
@@ -1982,7 +1985,11 @@ export async function handleInference(req, res, url, body = null, ctx = null, co
     const { hosted, audit } = hostedSetup(srv, req);
     if (!skipHostedTools) await attachHostedTools(hosted, oai);
     const initialRun = await runCompletionFn(oai, model, g.signal, req, ctx);
-    const run = wrapHostedRun(initialRun, { hosted: skipHostedTools ? null : hosted, body: oai, model, g, req, ctx, runCompletionFn, audit });
+    const run = wrapHostedRun(initialRun, {
+      hosted: skipHostedTools ? null : hosted,
+      body: oai, model, g, req, ctx, runCompletionFn, audit,
+      disableToolCorrection: tcType === 'none' || Boolean(outFmt && (outFmt.type === 'json_schema' || outFmt.type === 'json_object')),
+    });
 
     try {
       if (oai.stream) {

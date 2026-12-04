@@ -493,17 +493,19 @@ async function ClaudeFreeWebPlugin(input, options = {}) {
 
     const first = await buildRun(secret, internal, { signal, metadata, curOpts, tk, reuseTurn });
 
+    const allowToolCorrection = clientToolNames.size > 0 && body.tool_choice?.type !== 'none';
     let finalEvents = first.events;
-    if (hosted?.enabled) {
+    if (hosted?.enabled || allowToolCorrection) {
       // tool-loop 约定 run.events 是返回生成器的函数，rerun 结果同样要包一层
       const asRun = (r) => ({ ...r, events: () => r.events });
       const wrapped = wrapRunWithHostedTools(asRun(first), {
         rerun: async (nextBody) => asRun(await buildRun(secret, nextBody, { signal, metadata, curOpts, tk })),
-        execute: (name, args, info) => hosted.execute(name, args, info),
-        isHosted: (name) => !clientToolNames.has(name) && hosted.isHosted(name),
+        execute: (name, args, info) => (hosted?.enabled ? hosted.execute(name, args, info) : Promise.resolve(null)),
+        isHosted: (name) => Boolean(hosted?.enabled && !clientToolNames.has(name) && hosted.isHosted(name)),
         body: internal,
         ctx: { _tools: first.upBody?.tools || [] },
         maxSteps: curOpts.maxSteps,
+        maxCorrectionRetries: allowToolCorrection ? 2 : 0,
         throwOnPreOutputRerunError: true,
         warn: (msg) => console.warn(String(msg).slice(0, 300)),
       });

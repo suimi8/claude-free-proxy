@@ -1,6 +1,6 @@
 {
   "name": "magpie-claude-free-web",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "magpie provider plugin: Claude Desktop free web sessions (claude.ai) as models for every agent",
   "type": "module",
   "main": "./index.mjs",

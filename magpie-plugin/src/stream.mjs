@@ -260,7 +260,7 @@ export async function* postProcessEvents(events, { declaredToolNames = [], model
         nextBlockIndex = Math.max(nextBlockIndex, ev.index + 1);
         const cb = ev.content_block || {};
         if (cb.type === 'tool_use') hasNativeTool = true;
-        if (cb.type === 'text' && !hasNativeTool && declaredToolNames.length) {
+        if (cb.type === 'text' && !hasNativeTool && declaredToolNames.length && !ev[Symbol.for('cfp.unsupported_tool_meta')]) {
           text = { index: ev.index, value: '', sent: 0, trigger: -1, closed: false };
           yield { ...ev, content_block: { ...cb, text: '' } };
           yield* appendText(cb.text || '');
