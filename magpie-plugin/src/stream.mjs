@@ -369,31 +369,69 @@ function isSubstantiveEvent(ev, { commitOnThinking = false } = {}) {
   return ev.type === 'message_stop';
 }
 
+const TIMED_OUT = Symbol('timed_out');
+
 /**
  * 预输出提交：在返回 Response 之前先消费事件流，直到出现首个实质输出
- * （正文/工具调用，及可选的 thinking_delta）或流结束。此阶段上游任何失败以 { ok: false, error } 返回，
- * 调用方把 error 抛出去让 magpie 换账号 failover，客户端不会看到半截响应。
+ * （正文/工具调用，及可选的 thinking_delta）或流结束。若已开始接收思考/信封进度，
+ * 超过 maxWaitMs（默认 15s）尚未等到可见正文时也会提前提交并配合 SSE ping 保活，
+ * 防止下游客户端（如 Codex 300s idle timeout）一直收不到响应头与事件而断流。
  * ping 心跳等非实质事件随缓冲一起提交；若流以零事件结束则返回 502。
  */
-export async function openCommittedStream(events, { maxBuffered = 8192, commitOnThinking = false } = {}) {
+export async function openCommittedStream(events, { maxBuffered = 8192, commitOnThinking = false, maxWaitMs = 15_000 } = {}) {
   const it = events[Symbol.asyncIterator]();
   const pending = [];
-  let sawSubstantive = false;
+  let sawProgress = false;
+  let deadline = null;
+  let inFlight = null;
+  const waitBudgetMs = Number.isFinite(+maxWaitMs) && +maxWaitMs > 0 ? +maxWaitMs : 0;
+
   while (pending.length < maxBuffered) {
     let ev;
     try {
-      const r = await it.next();
+      const nextP = it.next();
+      let r;
+      if (deadline !== null) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          nextP.catch(() => {});
+          inFlight = nextP;
+          break;
+        }
+        let timer;
+        r = await Promise.race([
+          nextP,
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, remaining, TIMED_OUT);
+            timer.unref?.();
+          }),
+        ]);
+        clearTimeout(timer);
+        if (r === TIMED_OUT) {
+          nextP.catch(() => {});
+          inFlight = nextP;
+          break;
+        }
+      } else {
+        r = await nextP;
+      }
       if (r.done) break;
       ev = r.value;
     } catch (e) {
       return { ok: false, error: e };
     }
     if (isSubstantiveEvent(ev, { commitOnThinking })) {
-      sawSubstantive = true;
       pending.push(ev);
       break;
     }
     pending.push(ev);
+    if (!sawProgress && (
+      ev?.type === 'message_start' ||
+      (ev?.type === 'content_block_delta' && (ev.delta?.type === 'thinking_delta' || ev.delta?.type === 'thinking_summary_delta'))
+    )) {
+      sawProgress = true;
+      if (waitBudgetMs > 0) deadline = Date.now() + waitBudgetMs;
+    }
   }
   if (pending.length === 0) {
     return {
@@ -405,6 +443,11 @@ export async function openCommittedStream(events, { maxBuffered = 8192, commitOn
   }
   async function* committed() {
     for (const p of pending) yield p;
+    if (inFlight) {
+      const firstAfter = await inFlight;
+      if (firstAfter.done) return;
+      yield firstAfter.value;
+    }
     for (;;) {
       const r = await it.next();
       if (r.done) return;
@@ -436,7 +479,7 @@ export function sseResponse(events, { signal = null, heartbeatMs = 8000 } = {}) 
           if (stopped || closed()) { clearHeartbeat(); return; }
           if (Date.now() - lastSentAt < Math.max(10, heartbeatMs * 0.75)) return;
           try {
-            controller.enqueue(encoder.encode(': keep-alive\n\n'));
+            controller.enqueue(encoder.encode(': keep-alive\n\nevent: ping\ndata: {"type":"ping"}\n\n'));
             lastSentAt = Date.now();
           } catch {
             clearHeartbeat();

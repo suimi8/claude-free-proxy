@@ -101,6 +101,8 @@ const DEFAULTS = {
   pruneMaxImages: 3,
   // 首个 thinking 块到来时即提交 SSE 流；默认关闭使思考阶段失败仍可跨账号重试
   commitOnThinking: false,
+  // 收到 message_start/thinking 进度后预输出最多等待毫秒数；超时则先提交 SSE 并发 ping 保活，防 Codex 空闲断连
+  commitWaitMs: 15_000,
   // Cloudflare challenge 连续触发阈值（达到后进入全池退避期）
   cfStormThreshold: 5,
   // 每个账号的并发上限（magpie.maxConcurrency 同义）
@@ -531,6 +533,7 @@ async function ClaudeFreeWebPlugin(input, options = {}) {
     const state = await openCommittedStream(finalEvents, {
       maxBuffered: 8192,
       commitOnThinking: curOpts.commitOnThinking === true,
+      maxWaitMs: Number.isFinite(+curOpts.commitWaitMs) ? Math.max(0, +curOpts.commitWaitMs) : DEFAULTS.commitWaitMs,
     });
     if (!state.ok) {
       if (isAbortLike(state.error)) throw state.error;

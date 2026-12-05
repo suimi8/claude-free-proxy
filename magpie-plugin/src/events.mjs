@@ -511,7 +511,7 @@ function progressPhase(ev, current, toolPending) {
 
 function stalled(clock) {
   const age = clock.lastByteAt === null ? 'none' : Math.max(0, Date.now() - clock.lastByteAt);
-  const err = bad(`upstream stopped making progress (phase=${clock.phase}, timeout_ms=${clock.timeoutMs}, last_byte_age_ms=${age})`);
+  const err = bad(`upstream stopped making progress (phase=${clock.phase}, timeout_ms=${clock.timeoutMs}, silent_ms=${clock.silentMs}, last_byte_age_ms=${age})`);
   err.code = 'UPSTREAM_STALLED';
   return err;
 }
@@ -561,10 +561,12 @@ async function* frames(stream, clock, options = {}) {
     for (;;) {
       // A partially arrived frame is never an idle boundary. Give it the normal stall
       // timeout; if it still doesn't finish, report an error rather than dropping it.
-      const grace = !size && clock.graceAt !== null && clock.graceAt <= clock.stallAt;
+      const silenceAt = (clock.lastByteAt ?? clock.startedAt ?? Date.now()) + (clock.silentMs || Infinity);
+      const effectiveStallAt = Math.min(clock.stallAt, silenceAt);
+      const grace = !size && clock.graceAt !== null && clock.graceAt <= effectiveStallAt;
       let r;
       try {
-        r = await readBy(reader, grace ? clock.graceAt : clock.stallAt, options?.signal);
+        r = await readBy(reader, grace ? clock.graceAt : effectiveStallAt, options?.signal);
       } catch (error) {
         if (options?.signal?.aborted || error?.name === 'AbortError' || error?.kind === 'client_gone') {
           throw clientGoneError();
@@ -674,8 +676,18 @@ export async function* validatedEvents(stream, tools = [], options = {}) {
   const configuredIdle = options.idleMs ?? process.env.SSE_IDLE_TIMEOUT_MS;
   const idleMs = duration(configuredIdle, 180_000, 1);
   const thinkingIdleMs = duration(options.thinkingIdleMs ?? process.env.SSE_THINKING_IDLE_TIMEOUT_MS ?? configuredIdle, 600_000, 1);
+  const defaultSilentMs = Math.min(90_000, Math.max(idleMs, thinkingIdleMs));
+  const silentMs = duration(options.silentMs ?? process.env.SSE_SILENT_TIMEOUT_MS, defaultSilentMs, 1);
   const graceMs = duration(options.graceMs ?? process.env.TOOL_PING_GRACE_MS, 2000, 0);
-  const clock = { phase: 'initial', timeoutMs: idleMs, stallAt: Date.now() + idleMs, graceAt: null, lastByteAt: null };
+  const clock = {
+    phase: 'initial',
+    timeoutMs: idleMs,
+    startedAt: Date.now(),
+    stallAt: Date.now() + idleMs,
+    silentMs,
+    graceAt: null,
+    lastByteAt: null,
+  };
   const declared = new Map(tools.map((t) => [t.name, t.input_schema || {}]));
   const open = new Map(),
     seen = new Set(),
