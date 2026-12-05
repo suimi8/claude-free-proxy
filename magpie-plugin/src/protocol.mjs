@@ -149,10 +149,6 @@ export function renderPrompt(body, opts = {}) {
   let prompt = '';
   if (systems.length) prompt += `[SYSTEM]\n${systems.join('\n\n')}\n\n`;
   prompt += parts.join('\n\n');
-  if (hasTools && parts.length > 0) {
-    const tailReminder = buildToolTailReminder(body);
-    if (tailReminder) prompt += `\n\n${tailReminder}`;
-  }
 
   if (prunedCount > 0 && savedChars > 0 && typeof opts.onPruned === 'function') {
     opts.onPruned({ prunedCount, savedChars });
@@ -280,61 +276,16 @@ function buildToolCallingInstruction(body) {
     ? ` Instead, use the declared tools (e.g., ${hints.join('; ')}).`
     : ' Answer or execute directly using available declared tools.') + codexGuard;
 
-  let rule5 = '5. All tools are declared in the tools list; call them directly by their full names, including MCP tools such as mcp__<service>__<tool>.';
-  if (declaredNames.length > 0) {
-    const shown = declaredNames.slice(0, 50);
-    const more = declaredNames.length > 50 ? `, ... (+${declaredNames.length - 50} more)` : '';
-    rule5 = `5. Call declared tools directly by their exact full names (including MCP tools such as mcp__<service>__<tool>). Declared tools: ${shown.join(', ')}${more}.`;
-  }
+  const rule5 = '5. Call tools directly by their exact full names as defined in the provided tool schemas (including MCP tools such as mcp__<service>__<tool>).';
 
   return (
     '[TOOL CALLING INSTRUCTION]\n' +
     '1. You are equipped with real tools via native tool_use. Invoke only the tools explicitly declared in the tools list.\n' +
     '2. The tags "[TOOL_CALL ...]" and "[TOOL_RESULT ...]" in previous messages are historical conversation transcription markers only.\n' +
-    '3. CRITICAL: When calling tools (including parallel tool calls), you MUST invoke native tool calls (tool_use). NEVER output literal "[TOOL_CALL ...]", "<function_calls>", "<invoke>", "<tool_call>", "<arg_key>", "<arg_value>", or raw JSON tool-call arrays/objects like [{"name":"...","arguments":{...}}] in your response content.\n' +
+    '3. When calling tools (including parallel tool calls), invoke native tool calls (tool_use) rather than outputting literal "[TOOL_CALL ...]", "<function_calls>", "<invoke>", "<tool_call>", "<arg_key>", "<arg_value>", or raw JSON tool-call arrays/objects like [{"name":"...","arguments":{...}}] in response text.\n' +
     `4. Internal web/container sandbox tools (${absentSandbox.join(', ')}) do NOT exist in this session and MUST NEVER be called.${rule4Tail}\n` +
     rule5
   );
-}
-
-function buildToolTailReminder(body) {
-  const declaredNames = extractDeclaredToolNames(body);
-  if (declaredNames.length === 0) return '';
-  const declaredLower = new Set(declaredNames.map((n) => n.toLowerCase()));
-  const findDeclared = (candidates) => {
-    for (const cand of candidates) {
-      const target = cand.toLowerCase();
-      const hit = declaredNames.find((n) => n.toLowerCase() === target);
-      if (hit) return hit;
-    }
-    return null;
-  };
-  const absentSandbox = WEB_SANDBOX_TOOL_NAMES
-    .filter((n) => !declaredLower.has(n))
-    .map((n) => `"${n}"`);
-  const shown = declaredNames.slice(0, 25);
-  const more = declaredNames.length > 25 ? `, ... (+${declaredNames.length - 25} more)` : '';
-  const shellName = findDeclared(['exec_command', 'shell_command']);
-  const editName = findDeclared(['apply_patch', 'Edit', 'edit_file']);
-  const isCodexShell = Boolean(shellName) && !declaredLower.has('read') && !declaredLower.has('read_file');
-
-  let actionHint = '';
-  if (isCodexShell) {
-    actionHint = ` To read files or inspect directories, call "${shellName}" (NEVER call "view" or "view_image" for text/code files); to edit files, use "${editName || shellName}".`;
-  } else {
-    const pairs = [];
-    const readTool = !declaredLower.has('view') ? findDeclared(['Read', 'read_file']) : null;
-    const editTool = !declaredLower.has('str_replace') ? findDeclared(['Edit', 'edit_file']) : null;
-    const writeTool = !declaredLower.has('create_file') ? findDeclared(['Write', 'write_file']) : null;
-    const bashTool = !declaredLower.has('bash_tool') ? findDeclared(['Bash', 'bash']) : null;
-    if (readTool) pairs.push(`"${readTool}" not "view"`);
-    if (editTool) pairs.push(`"${editTool}" not "str_replace"`);
-    if (writeTool) pairs.push(`"${writeTool}" not "create_file"`);
-    if (bashTool) pairs.push(`"${bashTool}" not "bash_tool"`);
-    if (pairs.length) actionHint = ` Use ${pairs.join(', ')}.`;
-  }
-  const banClause = absentSandbox.length ? ` NEVER call ${absentSandbox.join('/')}.` : '';
-  return `[TOOL REMINDER] Invoke ONLY declared native tool_use (${shown.join(', ')}${more}).${banClause}${actionHint} Never output raw JSON or <tool_call> XML tool-call text.`;
 }
 
 /**

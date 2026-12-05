@@ -1081,15 +1081,17 @@ export async function* validatedEvents(stream, tools = [], options = {}) {
         name: 'AbortError', kind: 'client_gone', status: 499,
       });
     }
-    // A terminal delta proves the turn ended; a closed content block alone does not.
-    if (e.code !== 'UPSTREAM_TRANSPORT_INTERRUPTED' || e.partialFrame || !reason || open.size) throw e;
+    // A terminal delta or a fully closed, schema-validated tool turn survives a clean post-tool socket close.
+    const completedToolTurn = !open.size && Boolean(held) && executableTools > 0 && lastWasTool;
+    if (e.code !== 'UPSTREAM_TRANSPORT_INTERRUPTED' || e.partialFrame || open.size || !(reason || completedToolTurn)) throw e;
   }
   if (clock.ended) return;
   if (options?.signal?.aborted) throw Object.assign(new Error('client disconnected'), {
     name: 'AbortError', kind: 'client_gone', status: 499,
   });
-  // Keep the tool-ping compatibility path only when its timer actually expired, not on EOF.
-  if (open.size || !(reason || (graceExpired && held)))
+  const completedToolTurn = !open.size && Boolean(held) && executableTools > 0 && lastWasTool;
+  // Keep the tool-ping compatibility path only when its timer actually expired, or a validated tool turn completed cleanly.
+  if (open.size || !(reason || (graceExpired && held) || completedToolTurn))
     throw interrupted(clock, 'unexpected EOF before message completion');
   yield* commit();
   if (!reason) yield { type: 'message_delta', delta: { stop_reason: executableTools ? 'tool_use' : 'end_turn', stop_sequence: null } };

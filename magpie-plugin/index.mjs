@@ -94,11 +94,12 @@ const DEFAULTS = {
   skillsIndex: false,
   // 托管工具单请求最多续写轮数
   maxSteps: 8,
-  // 上下文瘦身
+  // 上下文瘦身与自动预算压缩
   pruneContext: true,
   pruneMaxToolChars: 8000,
   pruneKeepRecentTools: 4,
   pruneMaxImages: 3,
+  maxContextTokens: 140_000,
   // 首个 thinking 块到来时即提交 SSE 流；默认关闭使思考阶段失败仍可跨账号重试
   commitOnThinking: false,
   // 收到 message_start/thinking 进度后预输出最多等待毫秒数；超时则先提交 SSE 并发 ping 保活，防 Codex 空闲断连
@@ -584,10 +585,10 @@ async function ClaudeFreeWebPlugin(input, options = {}) {
         {
           key: 'pruneContext',
           type: 'boolean',
-          label: 'Context pruning',
-          description: 'Fold old large tool outputs and trim excess historical images to reduce prompt size.',
-          labels: { zh: '上下文瘦身' },
-          descriptions: { zh: '折叠较早的大体积工具输出并修剪过多历史图片，降低 prompt 体积。' },
+          label: 'Context pruning & auto-compaction',
+          description: 'Fold old large tool outputs, trim excess historical images, and auto-compact older turns when exceeding maxContextTokens.',
+          labels: { zh: '上下文瘦身与自动压缩' },
+          descriptions: { zh: '折叠较早的大体积工具输出、修剪过多历史图片，并在超出 maxContextTokens 预算时自动压缩早期轮次上下文。' },
           default: true,
         },
         {

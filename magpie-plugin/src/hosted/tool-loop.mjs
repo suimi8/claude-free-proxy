@@ -48,28 +48,20 @@ function declaredNamesForCorrection(currentBody, ctx) {
 function buildCorrectionPrompt(rejectedEntries, declaredNames) {
   const declaredLower = new Set(declaredNames.map((n) => n.toLowerCase()));
   const lines = rejectedEntries.map(({ meta }) => {
-    const parts = [`- Attempted: "${meta?.attempted || 'unknown'}"`];
+    const parts = [`- Attempted tool: "${meta?.attempted || 'unknown'}"`];
     const args = String(meta?.rawArgs || '').trim().slice(0, 1200);
     if (args) parts.push(`Args: ${args}`);
-    if (meta?.suggestion?.length) parts.push(`Use declared alternative: ${meta.suggestion.join(', ')}`);
+    if (meta?.suggestion?.length) parts.push(`Suggested declared alternatives: ${meta.suggestion.join(', ')}`);
     return parts.join(' | ');
   });
   const shellTool = declaredNames.find((n) => n.toLowerCase() === 'exec_command' || n.toLowerCase() === 'shell_command');
   const codexHint = shellTool && !declaredLower.has('read') && !declaredLower.has('read_file')
-    ? `\n4. To read files or inspect directories, call "${shellTool}" (NEVER call "view" or "view_image" for text/code files).`
+    ? `\nTo read files or inspect directories, call "${shellTool}" from the session tool schemas instead of "view".`
     : '';
-  const listLine = declaredNames.length
-    ? `Declared tools available in this session: ${declaredNames.join(', ')}.`
-    : 'Call ONLY tools explicitly declared in the tools list.';
   return (
-    '[TOOL CORRECTION NOTICE]\n' +
-    'Your previous tool call was REJECTED and NOT executed because the tool name is not declared in this session:\n' +
+    'Tool execution feedback: the previous tool call was skipped because that tool is not defined in the current tool schemas.\n' +
     `${lines.join('\n')}\n` +
-    `${listLine}\n` +
-    'CRITICAL INSTRUCTION:\n' +
-    '1. Do NOT apologize, explain the error, or repeat your previous prose.\n' +
-    '2. Immediately emit a native tool_use calling ONLY a declared tool listed above with valid arguments.\n' +
-    '3. NEVER call "view", "str_replace", "create_file", "bash_tool", "present_files", or "repl". Never output raw JSON tool calls as plain text.' +
+    'Please retry using an appropriate tool from the session tool schemas via native tool_use, without apologizing or repeating earlier prose.' +
     codexHint
   );
 }

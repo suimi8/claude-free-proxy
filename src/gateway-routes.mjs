@@ -683,6 +683,7 @@ export async function handleStatic(req, res, url, context = {}) {
         prune_context: st.prune_context,
         prune_max_tool_chars: st.prune_max_tool_chars,
         prune_keep_recent_tools: st.prune_keep_recent_tools,
+        max_context_tokens: st.max_context_tokens,
         default_effort: st.default_effort,
       },
       accounts: (st.accounts || []).map(a => ({
@@ -1704,6 +1705,7 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
         prune_context: st.prune_context,
         prune_max_tool_chars: st.prune_max_tool_chars,
         prune_keep_recent_tools: st.prune_keep_recent_tools,
+        max_context_tokens: st.max_context_tokens,
         default_effort: st.default_effort,
         domain_blacklist: st.domain_blacklist || [],
         ...publicSettingsFn(setts),
@@ -2142,7 +2144,7 @@ export async function handleInference(req, res, url, body = null, ctx = null, co
           }
           run.release(false, e.message);
           if (e.kind !== 'client_gone' && !res.destroyed && !res.writableEnded) {
-            console.warn(`[gateway] Messages mid-stream error: status=${errStatus} code=${e.code || e.kind || ''} msg=${String(e.message || e).slice(0, 300)}`);
+            console.warn(`[gateway] Messages mid-stream error: status=${errStatus} code=${e.code || e.kind || ''} cause=${e.transportCause || e.cause?.code || ''} phase=${e.transportPhase || ''} partial=${e.partialFrame ? 1 : 0} msg=${String(e.message || e).slice(0, 300)}`);
             try {
               const type = errStatus === 429 ? 'rate_limit_error' : 'api_error';
               await send({ type: 'error', error: { type, message: e.message } });

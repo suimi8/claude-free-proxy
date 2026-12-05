@@ -5,7 +5,11 @@
  * 账号池智能调度与故障转移（Failover）以及首字前故障重试机制（Stream Recovery）。
  */
 import { randomUUID } from 'node:crypto';
-import { optimizeContext } from './context-optimizer.mjs';
+import {
+  optimizeContext,
+  estimateOverheadTokens,
+  DEFAULT_MAX_CONTEXT_TOKENS,
+} from './context-optimizer.mjs';
 import {
   renderPrompt,
   textOf,
@@ -105,12 +109,34 @@ export function prepareContext(body, pool = null) {
   const p = pool || (this instanceof CompletionEngine ? this.pool : null) || getDefaultEngine()?.pool;
   if (p?.data?.pruneContext !== false && Array.isArray(body?.messages)) {
     const maxToolChars = +(p?.data?.pruneMaxToolChars || 8000);
+    let maxContextTokens = DEFAULT_MAX_CONTEXT_TOKENS;
+    if (typeof p?.data?.maxContextTokens === 'number' && Number.isFinite(p.data.maxContextTokens) && p.data.maxContextTokens >= 0) {
+      maxContextTokens = p.data.maxContextTokens;
+    } else {
+      const rawMaxCtx = String(process.env.MAX_CONTEXT_TOKENS ?? '').trim().toLowerCase();
+      if (rawMaxCtx === '0' || rawMaxCtx === 'off' || rawMaxCtx === 'false') {
+        maxContextTokens = 0;
+      } else {
+        const envCtx = rawMaxCtx !== '' ? Number(rawMaxCtx) : NaN;
+        if (Number.isFinite(envCtx) && envCtx >= 8000) maxContextTokens = Math.floor(envCtx);
+      }
+    }
+    const overheadTokens = estimateOverheadTokens({
+      system: body.system,
+      tools: body.tools,
+      functions: body.functions,
+    });
     return {
       ...body,
       messages: optimizeContext(body.messages, {
         keepRecentTurns: Math.max(2, +(p?.data?.pruneKeepRecentTools || 4)),
         maxImages: 3,
         maxChars: maxToolChars,
+        maxContextTokens,
+        overheadTokens,
+        onCompacted: (info) => {
+          console.log(`[context] 自动压缩上下文: ${info.beforeTokens} -> ${info.afterTokens} tokens (limit=${info.maxContextTokens}, stage=${info.stage}, msgs=${info.beforeMessages}->${info.afterMessages}, droppedTurns=${info.droppedUnits})`);
+        },
       }),
     };
   }

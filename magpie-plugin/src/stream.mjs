@@ -11,7 +11,11 @@
 import { randomUUID } from 'node:crypto';
 import { validatedEvents } from './events.mjs';
 import { extractPseudoToolCalls, findToolCallTrigger, isInsideCodeFence } from './pseudo-tools.mjs';
-import { optimizeContext } from './hosted/context-optimizer.mjs';
+import {
+  optimizeContext,
+  estimateOverheadTokens,
+  DEFAULT_MAX_CONTEXT_TOKENS,
+} from './hosted/context-optimizer.mjs';
 import {
   collectImages, uploadImages, ensureOrg, createConversation, callCompletion, clientGoneError, noteUpstreamSuccess,
 } from './upstream.mjs';
@@ -37,16 +41,32 @@ export async function runAttempt({ acct, internalBody, options = {}, signal, onM
     ? Math.floor(+options.pruneKeepRecentTools) : undefined;
   const pruneMaxImages = Number.isFinite(+options.pruneMaxImages) && +options.pruneMaxImages >= 0
     ? Math.floor(+options.pruneMaxImages) : 3;
+  const rawMaxCtx = options.maxContextTokens;
+  const maxContextTokens = rawMaxCtx === 0 || rawMaxCtx === false
+    ? 0
+    : (Number.isFinite(+rawMaxCtx) && +rawMaxCtx > 0 ? Math.floor(+rawMaxCtx) : DEFAULT_MAX_CONTEXT_TOKENS);
 
-  // 1. 上下文优化：修剪历史旧图片与冗长工具输出
+  // 1. 上下文优化：修剪历史旧图片、冗长工具输出，并在超预算时三阶段自动压缩上下文
   let body = internalBody;
+  let compacted = false;
   if (pruneEnabled && Array.isArray(body?.messages)) {
+    const overheadTokens = estimateOverheadTokens({
+      system: body.system,
+      tools: body.tools,
+      functions: body.functions,
+    });
     body = {
       ...body,
       messages: optimizeContext(body.messages, {
         keepRecentTurns: Math.max(2, pruneKeepRecent ?? 4),
         maxImages: pruneMaxImages,
         maxChars: pruneMaxChars ?? 8000,
+        maxContextTokens,
+        overheadTokens,
+        onCompacted: (info) => {
+          compacted = true;
+          console.log(`[context] 自动压缩上下文: ${info.beforeTokens} -> ${info.afterTokens} tokens (limit=${info.maxContextTokens}, stage=${info.stage}, msgs=${info.beforeMessages}->${info.afterMessages}, droppedTurns=${info.droppedUnits})`);
+        },
       }),
     };
   }
@@ -75,9 +95,9 @@ export async function runAttempt({ acct, internalBody, options = {}, signal, onM
     if (up.uuids.length) console.log(`[image] ${up.uuids.length} 张已上传, ${up.failed.length} 张失败`);
   }
 
-  // 4. 建会话或复用上游会话并发起 completion
+  // 4. 建会话或复用上游会话并发起 completion（触发上下文压缩时重新开启干净上游会话）
   let conv, stream;
-  if (reuseTurn?.parent && !images.length) {
+  if (reuseTurn?.parent && !images.length && !compacted) {
     const hist = (body.messages || []).filter(m => m.role !== 'system' && m.role !== 'developer');
     const lastText = textOf(hist[hist.length - 1]?.content) || 'hi';
     const reuseBody = { ...upBody, prompt: lastText, parent_message_uuid: reuseTurn.parent.parent_uuid };
@@ -512,7 +532,7 @@ export function sseResponse(events, { signal = null, heartbeatMs = 8000 } = {}) 
         }
       } catch (e) {
         if (e?.kind !== 'client_gone' && e?.name !== 'AbortError' && !closed()) {
-          console.warn(`[stream] mid-response error: status=${e?.status || 502} kind=${e?.kind || 'unknown'} code=${e?.code || ''} msg=${String(e?.message || e).slice(0, 300)}`);
+          console.warn(`[stream] mid-response error: status=${e?.status || 502} kind=${e?.kind || 'unknown'} code=${e?.code || ''} cause=${e?.transportCause || e?.cause?.code || ''} phase=${e?.transportPhase || ''} partial=${e?.partialFrame ? 1 : 0} msg=${String(e?.message || e).slice(0, 300)}`);
           try {
             const type = e?.status === 429 || e?.kind === 'rate_limit' ? 'rate_limit_error' : 'api_error';
             const message = String(e?.message || e).slice(0, 500);

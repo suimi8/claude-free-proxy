@@ -95,6 +95,7 @@ node magpie-plugin/tools/kyc-check.mjs --json --concurrency 4
 | `skillsIndex` | `false` | 是否把技能索引注入系统提示（暴露于 `auth.options`，默认只靠 `load_skill` 描述里的名单） |
 | `maxSteps` | `8` | 单次请求托管工具最多续写轮数 |
 | `pruneContext` / `pruneMaxToolChars` / `pruneKeepRecentTools` / `pruneMaxImages` | `true` / `8000` / `4` / `3` | 上下文瘦身：折叠旧工具输出并仅保留最近若干轮历史图片（`pruneContext` 暴露于 `auth.options`） |
+| `maxContextTokens` | `140000` | 自动上下文预算上限（估算总输入 tokens 超过此值时触发三阶段自动压缩，`0` 表示关闭） |
 | `commitOnThinking` | `false` | 默认关闭，使思考阶段断流/卡死返回 502 供跨账号重试；开启后则在首个 thinking 增量到达时即提交 SSE 流（暴露于 `auth.options`） |
 | `commitWaitMs` | `15000` | 关闭 `commitOnThinking` 时收到 `message_start` / `thinking` 进度后的最长预输出等待时间（毫秒），超时自动提交并发 `event: ping` 保活 |
 | `cfStormThreshold` | `5` | 连续触发 Cloudflare challenge 多少次后激活全池 CF 风暴退避 |

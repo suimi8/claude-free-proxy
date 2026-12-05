@@ -209,6 +209,7 @@ export class AccountPool {
       pruneContext: undefined,
       pruneMaxToolChars: undefined,
       pruneKeepRecentTools: undefined,
+      maxContextTokens: undefined,
       defaultEffort: undefined,
       domainBlacklist: [],
       accounts: [],
@@ -295,6 +296,16 @@ export class AccountPool {
       const rawKeep = process.env.PRUNE_KEEP_RECENT_TOOLS;
       const envKeep = rawKeep != null && rawKeep !== '' ? Number(rawKeep) : NaN;
       this.data.pruneKeepRecentTools = Number.isFinite(envKeep) && envKeep >= 0 ? Math.floor(envKeep) : 4;
+    }
+    if (typeof this.data.maxContextTokens !== 'number' || !Number.isFinite(this.data.maxContextTokens)
+        || (this.data.maxContextTokens !== 0 && this.data.maxContextTokens < 8000)) {
+      const rawMaxCtx = String(process.env.MAX_CONTEXT_TOKENS ?? '').trim().toLowerCase();
+      if (rawMaxCtx === '0' || rawMaxCtx === 'off' || rawMaxCtx === 'false') {
+        this.data.maxContextTokens = 0;
+      } else {
+        const envCtx = rawMaxCtx !== '' ? Number(rawMaxCtx) : NaN;
+        this.data.maxContextTokens = Number.isFinite(envCtx) && envCtx >= 8000 ? Math.floor(envCtx) : 140000;
+      }
     }
     if (typeof this.data.defaultEffort !== 'string' || !['low', 'medium', 'high', 'xhigh', 'max'].includes(this.data.defaultEffort)) {
       const eff = String(process.env.DEFAULT_EFFORT || 'max').trim().toLowerCase();
@@ -1105,6 +1116,14 @@ export class AccountPool {
       }
       this.data.pruneKeepRecentTools = Math.floor(k);
     }
+    const rawMaxCtx = opts.maxContextTokens ?? opts.max_context_tokens;
+    if (rawMaxCtx != null) {
+      const c = +rawMaxCtx;
+      if (!Number.isFinite(c) || (c !== 0 && (c < 8000 || c > 1000000))) {
+        throw Object.assign(new Error('maxContextTokens 必须为 0（关闭）或在 8000..1000000 之间'), { status: 400 });
+      }
+      this.data.maxContextTokens = Math.floor(c);
+    }
     if (opts.sessionAffinity !== undefined) {
       this.data.sessionAffinity = Boolean(opts.sessionAffinity);
     }
@@ -1137,6 +1156,7 @@ export class AccountPool {
       prune_context: this.data.pruneContext,
       prune_max_tool_chars: this.data.pruneMaxToolChars,
       prune_keep_recent_tools: this.data.pruneKeepRecentTools,
+      max_context_tokens: this.data.maxContextTokens,
       default_effort: this.data.defaultEffort,
       domain_blacklist: this.data.domainBlacklist,
     };
@@ -1163,6 +1183,7 @@ export class AccountPool {
       prune_context: this.data.pruneContext,
       prune_max_tool_chars: this.data.pruneMaxToolChars,
       prune_keep_recent_tools: this.data.pruneKeepRecentTools,
+      max_context_tokens: this.data.maxContextTokens,
       default_effort: this.data.defaultEffort,
       domain_blacklist: this.data.domainBlacklist,
       total: this.data.accounts.length,

@@ -16,9 +16,124 @@
  *    智能修剪早期的 tool/function 输出。最近 2 轮的工具结果保留完整；
  *    早期的工具结果如果超过 2000 字符，保留头部 15 行 + 尾部 15 行，
  *    中间替换为 "... [已省略中间 N 行输出] ..."，且严格保证不损坏 JSON 结构或消息数组结构。
+ * 3. compactContextToBudget(messages, options = {})
+ *    基于 token 预算的三阶段渐进式上下文自动压缩：
+ *    - 阶段 1：收紧历史工具输出与 tool_calls/tool_use 大参数；
+ *    - 阶段 2：移除历史 thinking 块并折叠早期长文本对话；
+ *    - 阶段 3：按完整交互步（绝不拆散 tool_use/tool_result 配对）滑窗淘汰早期轮次，
+ *      保留全部 system/developer、首轮用户意图、确定性压缩摘要与最新完整对话窗口。
  */
 
 export const IMAGE_PLACEHOLDER = '[历史图片: 早期对话已接收并分析完毕]';
+export const DEFAULT_MAX_CONTEXT_TOKENS = 140_000;
+
+function safeJsonStringify(val) {
+  if (typeof val === 'string') return val;
+  if (val == null) return '';
+  try {
+    return JSON.stringify(val) || '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * CJK 感知的轻量 token 估算（与 prompt-renderer / protocol 口径一致）
+ * @param {string} text
+ * @returns {number}
+ */
+export function estimateTextTokens(text) {
+  if (!text || typeof text !== 'string') return 0;
+  const cjk = (text.match(/[\u3000-\u9fff\uf900-\ufaff\uff00-\uffef]/g) || []).length;
+  return Math.ceil(cjk + (text.length - cjk) / 4);
+}
+
+function estimateContentTokens(content) {
+  if (content == null) return 0;
+  if (typeof content === 'string') return estimateTextTokens(content);
+  if (Array.isArray(content)) {
+    let total = 0;
+    for (const block of content) {
+      if (typeof block === 'string') {
+        total += estimateTextTokens(block);
+        continue;
+      }
+      if (!block || typeof block !== 'object') continue;
+      if (isImageBlock(block)) {
+        total += 100;
+        continue;
+      }
+      if (block.type === 'text' || block.type === 'input_text') {
+        total += estimateTextTokens(block.text);
+      } else if (block.type === 'thinking') {
+        total += estimateTextTokens(block.thinking || block.text);
+      } else if (block.type === 'tool_use') {
+        total += estimateTextTokens(block.name) + estimateTextTokens(safeJsonStringify(block.input)) + 16;
+      } else if (block.type === 'tool_result') {
+        total += estimateContentTokens(block.content) + 16;
+      } else {
+        total += estimateTextTokens(safeJsonStringify(block));
+      }
+    }
+    return total;
+  }
+  if (typeof content === 'object') {
+    return estimateTextTokens(safeJsonStringify(content));
+  }
+  return 0;
+}
+
+/**
+ * 估算单条内部消息占用的 token 数
+ * @param {object} msg
+ * @returns {number}
+ */
+export function estimateMessageTokens(msg) {
+  if (!msg || typeof msg !== 'object') return 0;
+  let total = 12 + estimateContentTokens(msg.content);
+  if (Array.isArray(msg.tool_calls)) {
+    for (const tc of msg.tool_calls) {
+      if (!tc || typeof tc !== 'object') continue;
+      const fn = tc.function || {};
+      const args = typeof fn.arguments === 'string' ? fn.arguments : safeJsonStringify(fn.arguments);
+      total += 12 + estimateTextTokens(fn.name) + estimateTextTokens(args);
+    }
+  }
+  if (msg.function_call && typeof msg.function_call === 'object') {
+    const args = typeof msg.function_call.arguments === 'string'
+      ? msg.function_call.arguments
+      : safeJsonStringify(msg.function_call.arguments);
+    total += 12 + estimateTextTokens(msg.function_call.name) + estimateTextTokens(args);
+  }
+  return total;
+}
+
+/**
+ * 估算消息列表总 token 数
+ * @param {Array} messages
+ * @returns {number}
+ */
+export function estimateMessagesTokens(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return 0;
+  let total = 0;
+  for (const m of messages) total += estimateMessageTokens(m);
+  return total;
+}
+
+/**
+ * 估算请求固定开销（system 提示 + 工具 schema + 基础协议封装）
+ * @param {object} [opts]
+ * @returns {number}
+ */
+export function estimateOverheadTokens({ system, tools, functions } = {}) {
+  let total = 200;
+  if (system != null) total += estimateContentTokens(system);
+  const rawTools = Array.isArray(tools) && tools.length
+    ? tools
+    : (Array.isArray(functions) && functions.length ? functions : null);
+  if (rawTools) total += estimateTextTokens(safeJsonStringify(rawTools));
+  return total;
+}
 
 /**
  * 判断后续下一条交互消息（跳过 system/developer）是否为 tool/function 结果消息
@@ -562,8 +677,499 @@ export function pruneToolOutputs(messages, options = {}) {
   return result;
 }
 
+function isToolResultUserMessage(msg) {
+  return Boolean(
+    msg
+    && typeof msg === 'object'
+    && msg.role === 'user'
+    && Array.isArray(msg.content)
+    && msg.content.some(b => b && b.type === 'tool_result')
+  );
+}
+
 /**
- * 组合优化器：同时执行媒体图片修剪与长工具输出修剪
+ * 将对话消息切分为不可拆分的步级原子单元，确保 assistant tool_use/tool_calls
+ * 与对应的 tool / function / tool_result 永远成对保留或成对淘汰。
+ * @param {Array} convMsgs
+ * @returns {Array<Array>}
+ */
+function partitionHistoryUnits(convMsgs) {
+  const units = [];
+  let i = 0;
+  while (i < convMsgs.length) {
+    const m = convMsgs[i];
+    if (!m || typeof m !== 'object') {
+      units.push([m]);
+      i++;
+      continue;
+    }
+    const next = convMsgs[i + 1];
+    const hasToolCalls = m.role === 'assistant' && (
+      (Array.isArray(m.tool_calls) && m.tool_calls.length > 0)
+      || (Array.isArray(m.content) && m.content.some(b => b && b.type === 'tool_use'))
+      || (next && (next.role === 'tool' || next.role === 'function' || isToolResultUserMessage(next)))
+    );
+    if (hasToolCalls) {
+      let j = i + 1;
+      while (j < convMsgs.length) {
+        const follow = convMsgs[j];
+        if (follow && (follow.role === 'tool' || follow.role === 'function' || isToolResultUserMessage(follow))) {
+          j++;
+        } else {
+          break;
+        }
+      }
+      units.push(convMsgs.slice(i, j));
+      i = j;
+    } else {
+      units.push([m]);
+      i++;
+    }
+  }
+  return units;
+}
+
+function pruneOldToolCallArgs(messages, { keepRecentTurns = 2, maxChars = 500 } = {}) {
+  if (!Array.isArray(messages) || messages.length === 0) return messages;
+  const turnDistances = computeTurnDistances(messages);
+  const jsonMaxChars = Math.max(200, Math.floor(maxChars * 0.6));
+  const jsonOpts = { maxChars: jsonMaxChars, headLines: 3, tailLines: 3 };
+
+  return messages.map((m, idx) => {
+    if (!m || typeof m !== 'object' || m.role !== 'assistant' || turnDistances[idx] < keepRecentTurns) {
+      return m && typeof m === 'object' ? { ...m } : m;
+    }
+    let nextMsg = m;
+    let cloned = false;
+
+    if (Array.isArray(m.tool_calls)) {
+      const nextCalls = m.tool_calls.map(tc => {
+        if (!tc?.function || typeof tc.function.arguments !== 'string' || tc.function.arguments.length <= maxChars) {
+          return tc;
+        }
+        const orig = tc.function.arguments;
+        let shortened = null;
+        const trimmed = orig.trim();
+        if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+          try {
+            const parsed = JSON.parse(orig);
+            const candidate = JSON.stringify(pruneJsonObject(parsed, jsonOpts));
+            if (candidate && candidate.length < orig.length) shortened = candidate;
+          } catch {
+            // 非法 JSON 走纯文本折行兜底
+          }
+        }
+        if (!shortened) {
+          const lineFolded = pruneLines(orig, 3, 3, jsonMaxChars);
+          if (lineFolded && lineFolded.length < orig.length) shortened = lineFolded;
+        }
+        if (!shortened) return tc;
+        return { ...tc, function: { ...tc.function, arguments: shortened } };
+      });
+      if (nextCalls.some((c, k) => c !== m.tool_calls[k])) {
+        nextMsg = { ...m, tool_calls: nextCalls };
+        cloned = true;
+      }
+    }
+
+    if (Array.isArray(m.content)) {
+      const nextContent = m.content.map(b => {
+        if (!b || b.type !== 'tool_use' || !b.input || typeof b.input !== 'object') return b;
+        const rawLen = safeJsonStringify(b.input).length;
+        if (rawLen <= maxChars) return b;
+        const prunedInput = pruneJsonObject(b.input, jsonOpts);
+        if (safeJsonStringify(prunedInput).length >= rawLen) return b;
+        return { ...b, input: prunedInput };
+      });
+      if (nextContent.some((c, k) => c !== m.content[k])) {
+        nextMsg = cloned ? { ...nextMsg, content: nextContent } : { ...m, content: nextContent };
+        cloned = true;
+      }
+    }
+
+    return cloned ? nextMsg : { ...m };
+  });
+}
+
+function foldPlainText(text, headLines, tailLines, maxChars) {
+  if (typeof text !== 'string' || text.length <= maxChars) return text;
+  const lineFolded = pruneLines(text, headLines, tailLines, maxChars);
+  if (lineFolded.length <= maxChars) return lineFolded;
+  const keep = Math.max(40, Math.floor((maxChars - 36) / 2));
+  if (text.length > keep * 2 + 40) {
+    const omitted = text.length - keep * 2;
+    const hardFolded = `${text.slice(0, keep)}\n... [已省略 ${omitted} 字符] ...\n${text.slice(-keep)}`;
+    if (hardFolded.length < lineFolded.length) return hardFolded;
+  }
+  return lineFolded;
+}
+
+function foldOldProseAndThinking(messages, {
+  keepRecentTurns = 2,
+  maxChars = 800,
+  headLines = 4,
+  tailLines = 4,
+  stripThinking = true,
+} = {}) {
+  if (!Array.isArray(messages) || messages.length === 0) return messages;
+  const turnDistances = computeTurnDistances(messages);
+  const firstUserIdx = messages.findIndex(m => m && m.role === 'user' && !isToolResultUserMessage(m));
+
+  return messages.map((m, idx) => {
+    if (!m || typeof m !== 'object') return m;
+    if (m.role === 'system' || m.role === 'developer' || turnDistances[idx] < keepRecentTurns) {
+      return { ...m };
+    }
+    const limit = idx === firstUserIdx ? Math.max(maxChars, 4000) : maxChars;
+
+    if (typeof m.content === 'string') {
+      const folded = foldPlainText(m.content, headLines, tailLines, limit);
+      return folded === m.content ? { ...m } : { ...m, content: folded };
+    }
+
+    if (Array.isArray(m.content)) {
+      let changed = false;
+      let filtered = m.content;
+      if (stripThinking && m.content.some(b => b && b.type === 'thinking')) {
+        filtered = m.content.filter(b => !(b && b.type === 'thinking'));
+        if (filtered.length === 0) {
+          filtered = [{ type: 'text', text: '[已省略早期思考过程]' }];
+        }
+        changed = true;
+      }
+      const nextContent = filtered.map(b => {
+        if (typeof b === 'string') {
+          const folded = foldPlainText(b, headLines, tailLines, limit);
+          if (folded !== b) changed = true;
+          return folded;
+        }
+        if (b && (b.type === 'text' || b.type === 'input_text') && typeof b.text === 'string') {
+          const folded = foldPlainText(b.text, headLines, tailLines, limit);
+          if (folded !== b.text) {
+            changed = true;
+            return { ...b, text: folded };
+          }
+        }
+        return b;
+      });
+      return changed ? { ...m, content: nextContent } : { ...m };
+    }
+
+    return { ...m };
+  });
+}
+
+function extractInlineText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map(b => {
+      if (typeof b === 'string') return b;
+      if (b && (b.type === 'text' || b.type === 'input_text') && typeof b.text === 'string') return b.text;
+      return '';
+    })
+    .filter(Boolean)
+    .join('\n');
+}
+
+function summarizeLine(raw, maxLen = 140) {
+  const clean = String(raw || '')
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(Boolean)
+    .slice(0, 2)
+    .join(' ')
+    .replace(/\s+/g, ' ');
+  if (!clean) return '';
+  return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
+}
+
+function collectToolArgHints(obj, targetSet) {
+  if (!obj || typeof obj !== 'object' || targetSet.size >= 15) return;
+  const HINT_KEYS = ['file_path', 'path', 'filepath', 'target_file', 'TargetFile', 'command', 'cmd', 'pattern', 'query', 'url'];
+  for (const k of HINT_KEYS) {
+    if (targetSet.size >= 15) break;
+    const v = obj[k];
+    if (typeof v === 'string' && v.trim()) {
+      const s = v.trim().replace(/\s+/g, ' ');
+      targetSet.add(s.length > 72 ? `${s.slice(0, 71)}…` : s);
+    }
+  }
+}
+
+function buildCompactedDigest(droppedUnits, maxChars = 2400) {
+  let droppedMsgCount = 0;
+  const userSnippets = [];
+  const seenUser = new Set();
+  const toolCounts = new Map();
+  const argHints = new Set();
+  let lastAssistantNote = '';
+
+  for (const unit of droppedUnits) {
+    for (const m of unit) {
+      droppedMsgCount++;
+      if (!m || typeof m !== 'object') continue;
+      if (m.role === 'user' && !isToolResultUserMessage(m)) {
+        const snippet = summarizeLine(extractInlineText(m.content), 140);
+        if (snippet && !seenUser.has(snippet) && userSnippets.length < 6) {
+          seenUser.add(snippet);
+          userSnippets.push(snippet);
+        }
+      } else if (m.role === 'assistant') {
+        if (Array.isArray(m.tool_calls)) {
+          for (const tc of m.tool_calls) {
+            const name = tc?.function?.name;
+            if (name) toolCounts.set(name, (toolCounts.get(name) || 0) + 1);
+            if (typeof tc?.function?.arguments === 'string') {
+              try { collectToolArgHints(JSON.parse(tc.function.arguments), argHints); } catch {}
+            } else if (tc?.function?.arguments && typeof tc.function.arguments === 'object') {
+              collectToolArgHints(tc.function.arguments, argHints);
+            }
+          }
+        }
+        if (Array.isArray(m.content)) {
+          for (const b of m.content) {
+            if (b && b.type === 'tool_use') {
+              if (b.name) toolCounts.set(b.name, (toolCounts.get(b.name) || 0) + 1);
+              if (b.input && typeof b.input === 'object') collectToolArgHints(b.input, argHints);
+            }
+          }
+        }
+        const assistantNote = summarizeLine(extractInlineText(m.content), 220);
+        if (assistantNote) lastAssistantNote = assistantNote;
+      }
+    }
+  }
+
+  const lines = [`[自动上下文压缩摘要 — 已折叠早期 ${droppedUnits.length} 步历史（共 ${droppedMsgCount} 条消息）]`];
+  if (userSnippets.length > 0) {
+    lines.push('早期用户请求：');
+    for (const s of userSnippets) lines.push(`- ${s}`);
+  }
+  if (toolCounts.size > 0) {
+    const topTools = [...toolCounts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 10)
+      .map(([name, cnt]) => `${name}×${cnt}`);
+    lines.push(`涉及工具调用：${topTools.join('、')}`);
+  }
+  if (argHints.size > 0) {
+    lines.push(`涉及路径/目标：${[...argHints].join('；')}`);
+  }
+  if (lastAssistantNote) {
+    lines.push(`折叠前最近进展：${lastAssistantNote}`);
+  }
+
+  const out = lines.join('\n');
+  return out.length > maxChars ? `${out.slice(0, Math.max(80, maxChars - 4))}\n...` : out;
+}
+
+function shrinkSingleMessage(msg, charCap) {
+  if (!msg || typeof msg !== 'object') return msg;
+  const copy = { ...msg };
+  if (typeof msg.content === 'string' && msg.content.length > charCap) {
+    copy.content = foldPlainText(msg.content, 3, 3, charCap);
+  } else if (Array.isArray(msg.content)) {
+    copy.content = msg.content.map(b => {
+      if (typeof b === 'string' && b.length > charCap) return foldPlainText(b, 3, 3, charCap);
+      if (!b || typeof b !== 'object') return b;
+      if ((b.type === 'text' || b.type === 'input_text') && typeof b.text === 'string' && b.text.length > charCap) {
+        return { ...b, text: foldPlainText(b.text, 3, 3, charCap) };
+      }
+      if (b.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.length > charCap) {
+        return { ...b, thinking: foldPlainText(b.thinking, 2, 2, charCap) };
+      }
+      if (b.type === 'tool_result') {
+        const nextToolContent = pruneToolContent(b.content, { maxChars: charCap, headLines: 3, tailLines: 3 });
+        if (nextToolContent !== b.content) return { ...b, content: nextToolContent };
+      }
+      return b;
+    });
+  }
+  if (Array.isArray(msg.tool_calls)) {
+    copy.tool_calls = msg.tool_calls.map(tc => {
+      if (!tc?.function || typeof tc.function.arguments !== 'string' || tc.function.arguments.length <= charCap) return tc;
+      return { ...tc, function: { ...tc.function, arguments: foldPlainText(tc.function.arguments, 2, 2, charCap) } };
+    });
+  }
+  return copy;
+}
+
+function shrinkUnitToBudget(unit, budgetTokens) {
+  if (estimateMessagesTokens(unit) <= budgetTokens) return unit;
+  let best = unit;
+  for (const cap of [2400, 1200, 600, 300, 200]) {
+    best = unit.map(m => shrinkSingleMessage(m, cap));
+    if (estimateMessagesTokens(best) <= budgetTokens) return best;
+  }
+  return best;
+}
+
+/**
+ * 基于 Token 预算的三阶段自动上下文压缩器（纯函数，不修改原数组）。
+ * 仅在估算总 token 数超过 maxContextTokens 时触发，依次通过：
+ * 1) 收紧旧工具输出与参数；2) 剔除旧 thinking 与折叠长 prose；3) 步级滑窗+摘要。
+ *
+ * @param {Array} messages
+ * @param {object} [options={}]
+ * @returns {Array}
+ */
+export function compactContextToBudget(messages, options = {}) {
+  if (!Array.isArray(messages)) return messages;
+  if (messages.length === 0) return [];
+
+  if (options.maxContextTokens === 0 || options.maxContextTokens === false) {
+    return messages;
+  }
+  const maxContextTokens = Number.isFinite(+options.maxContextTokens) && +options.maxContextTokens > 0
+    ? Math.floor(+options.maxContextTokens)
+    : DEFAULT_MAX_CONTEXT_TOKENS;
+  const overheadTokens = Math.max(0, Number.isFinite(+options.overheadTokens) ? Math.floor(+options.overheadTokens) : 0);
+
+  const beforeTokens = estimateMessagesTokens(messages) + overheadTokens;
+  if (beforeTokens <= maxContextTokens) return messages;
+
+  const beforeMessages = messages.length;
+  const keepRecentTurns = options.keepRecentTurns ?? 2;
+
+  // 阶段 1：激进折叠历史工具结果与旧 tool_calls / tool_use 大参数
+  let cur = pruneToolOutputs(messages, {
+    keepRecentTurns: Math.min(keepRecentTurns, 2),
+    maxChars: 1200,
+    headLines: 6,
+    tailLines: 6,
+  });
+  let curTokens = estimateMessagesTokens(cur) + overheadTokens;
+  if (curTokens > maxContextTokens) {
+    cur = pruneToolOutputs(cur, { keepRecentTurns: 1, maxChars: 400, headLines: 3, tailLines: 3 });
+    cur = pruneOldToolCallArgs(cur, { keepRecentTurns: 2, maxChars: 500 });
+    curTokens = estimateMessagesTokens(cur) + overheadTokens;
+  }
+  if (curTokens <= maxContextTokens) {
+    options.onCompacted?.({
+      stage: 1,
+      beforeTokens,
+      afterTokens: curTokens,
+      maxContextTokens,
+      beforeMessages,
+      afterMessages: cur.length,
+      droppedUnits: 0,
+      droppedMessages: 0,
+    });
+    return cur;
+  }
+
+  // 阶段 2：剔除历史 thinking 块并折叠早期纯文本对白
+  cur = foldOldProseAndThinking(cur, { keepRecentTurns: 2, maxChars: 800, headLines: 4, tailLines: 4, stripThinking: true });
+  curTokens = estimateMessagesTokens(cur) + overheadTokens;
+  if (curTokens > maxContextTokens) {
+    cur = foldOldProseAndThinking(cur, { keepRecentTurns: 1, maxChars: 300, headLines: 2, tailLines: 2, stripThinking: true });
+    curTokens = estimateMessagesTokens(cur) + overheadTokens;
+  }
+  if (curTokens <= maxContextTokens) {
+    options.onCompacted?.({
+      stage: 2,
+      beforeTokens,
+      afterTokens: curTokens,
+      maxContextTokens,
+      beforeMessages,
+      afterMessages: cur.length,
+      droppedUnits: 0,
+      droppedMessages: 0,
+    });
+    return cur;
+  }
+
+  // 阶段 3：按步级原子单元滑窗淘汰早期历史并生成确定性摘要
+  const systemMsgs = [];
+  const convMsgs = [];
+  for (const m of cur) {
+    if (m && (m.role === 'system' || m.role === 'developer')) {
+      systemMsgs.push(m);
+    } else {
+      convMsgs.push(m);
+    }
+  }
+
+  const units = partitionHistoryUnits(convMsgs);
+  if (units.length === 0) return systemMsgs;
+
+  const systemTokens = estimateMessagesTokens(systemMsgs);
+  const convBudget = Math.max(300, maxContextTokens - overheadTokens - systemTokens);
+  const firstUserKept = units.length > 2
+    && units[0].length === 1
+    && units[0][0]
+    && units[0][0].role === 'user'
+    && !isToolResultUserMessage(units[0][0]);
+
+  let firstUserMsgs = [];
+  if (firstUserKept) {
+    const capChars = Math.max(400, Math.min(6000, Math.floor(convBudget * 0.4)));
+    firstUserMsgs = [shrinkSingleMessage(units[0][0], capChars)];
+  }
+  const firstUserTokens = estimateMessagesTokens(firstUserMsgs);
+  const startBound = firstUserKept ? 1 : 0;
+  const remainingAfterFirst = Math.max(200, convBudget - firstUserTokens);
+
+  const unitTokenCosts = units.map(u => estimateMessagesTokens(u));
+  let totalRestTokens = 0;
+  for (let u = startBound; u < units.length; u++) totalRestTokens += unitTokenCosts[u];
+
+  const digestBudgetTokens = Math.min(900, Math.max(150, Math.floor(convBudget * 0.12)));
+  const willDrop = totalRestTokens > remainingAfterFirst;
+  const packBudget = willDrop
+    ? Math.max(200, remainingAfterFirst - digestBudgetTokens)
+    : remainingAfterFirst;
+
+  let tailStartIdx = units.length - 1;
+  let keptTailUnits = [shrinkUnitToBudget(units[tailStartIdx], packBudget)];
+  let tailTokens = estimateMessagesTokens(keptTailUnits[0]);
+
+  for (let u = units.length - 2; u >= startBound; u--) {
+    const cost = unitTokenCosts[u];
+    if (tailTokens + cost <= packBudget) {
+      keptTailUnits.unshift(units[u]);
+      tailTokens += cost;
+      tailStartIdx = u;
+    } else {
+      break;
+    }
+  }
+
+  const droppedUnits = units.slice(startBound, tailStartIdx);
+  let digestMsg = null;
+  let droppedMessages = 0;
+  if (droppedUnits.length > 0) {
+    for (const u of droppedUnits) droppedMessages += u.length;
+    const digestChars = Math.min(2400, digestBudgetTokens * 3);
+    digestMsg = { role: 'user', content: buildCompactedDigest(droppedUnits, digestChars) };
+  }
+
+  const keptTailMsgs = keptTailUnits.flat();
+  const finalMsgs = [
+    ...systemMsgs,
+    ...firstUserMsgs,
+    ...(digestMsg ? [digestMsg] : []),
+    ...keptTailMsgs,
+  ];
+  const afterTokens = estimateMessagesTokens(finalMsgs) + overheadTokens;
+
+  options.onCompacted?.({
+    stage: 3,
+    beforeTokens,
+    afterTokens,
+    maxContextTokens,
+    beforeMessages,
+    afterMessages: finalMsgs.length,
+    droppedUnits: droppedUnits.length,
+    droppedMessages,
+  });
+
+  return finalMsgs;
+}
+
+/**
+ * 组合优化器：同时执行媒体图片修剪、长工具输出修剪与超长上下文自动预算压缩
  * @param {Array} messages
  * @param {object} [options={}]
  * @returns {Array}
@@ -572,5 +1178,6 @@ export function optimizeContext(messages, options = {}) {
   const keepRecentTurns = options.keepRecentTurns ?? 2;
   const maxImages = options.maxImages ?? 3;
   const step1 = pruneMessageImages(messages, keepRecentTurns, maxImages);
-  return pruneToolOutputs(step1, options);
+  const step2 = pruneToolOutputs(step1, options);
+  return compactContextToBudget(step2, options);
 }
