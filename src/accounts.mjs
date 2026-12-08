@@ -201,7 +201,7 @@ export class AccountPool {
     return {
       version: 1,
       strategy: this.opts.strategy || 'least-loaded',
-      perAccountConcurrency: this.opts.perAccountConcurrency || 3,
+      perAccountConcurrency: this.opts.perAccountConcurrency || 1,
       minQuotaRemaining: undefined,
       maxFailover: this.opts.maxFailover || 3,
       waitTimeoutMs: this.opts.waitTimeoutMs || 30000,
@@ -236,7 +236,7 @@ export class AccountPool {
     } catch { /* 首次运行，用空池 */ }
     try { this._mtime = fs.statSync(this.file).mtimeMs; } catch { /* noop */ }
 
-    // 环境变量/构造参数优先于文件；都没给就保留文件值，兜底 3
+    // 环境变量/构造参数优先于文件；都没给就保留文件值，兜底 1
     if (this.opts.strategy) this.data.strategy = this.opts.strategy;
     if (!STRATEGIES.includes(this.data.strategy)) {
       // 非法值（手工改坏 / 环境变量拼错）一律回退默认，否则 acquire 会静默落到 round-robin 分支
@@ -249,7 +249,7 @@ export class AccountPool {
     if (this.opts.perAccountConcurrency > 0) {
       this.data.perAccountConcurrency = this.opts.perAccountConcurrency;
     } else if (!(this.data.perAccountConcurrency > 0)) {
-      this.data.perAccountConcurrency = 3;
+      this.data.perAccountConcurrency = 1;
     }
 
     // 额度切换阈值：文件里有就用文件（WebUI 可改），否则 MIN_QUOTA_REMAINING，默认 0.2（剩余 20% 切走）
@@ -356,6 +356,8 @@ export class AccountPool {
     a.exhaustedUntil = 0;       // 429 耗尽池一并出：旧凭据的配额窗口对新凭据没有参考意义
     a.exhaustedReason = '';
     a.exhaustedAt = 0;
+    a.last429At = 0;
+    a.lastRateLimitAt = 0;
     if (a.stats) a.stats.lastError = '';
   }
 
@@ -520,7 +522,7 @@ export class AccountPool {
     const thr = +this.data.minQuotaRemaining;
 
     // 智能会话粘性 (Session Affinity)：
-    // 只要该会话首选账号在可用列表中（eligible 已保证其 inflight < 3 且未冷却未排除），
+    // 只要该会话首选账号在可用列表中（eligible 已保证其 inflight < cap 且未冷却未排除），
     // 且剩余额度未破阈值，优先锁定该账号，确保吃满 Anthropic 官方前缀缓存（命中率 85%+）。
     // 若首选账号近期刚触发过 429，且池里还有其他非近期 429 的健康账号，则跳过粘性锁定切往更健康账号。
     if (this.data.sessionAffinity !== false && preferredId) {
@@ -623,6 +625,8 @@ export class AccountPool {
         cur.stats.lastError = '';
         cur.cooldownUntil = 0;
         cur.retryAfterUntil = 0;
+        cur.last429At = 0;
+        cur.lastRateLimitAt = 0;
       }
     }
     // 成功释放仅更新内存状态并通过 scheduleSave 批量防抖落盘，彻底消除高并发写盘风暴
@@ -751,6 +755,8 @@ export class AccountPool {
       }
       a.failStreak = 0;
       a.streaks = {};
+      a.last429At = 0;
+      a.lastRateLimitAt = 0;
       n++;
       console.log(`[pool] ${maskLabel(a.label)} 配额窗口已恢复（等了 ${waited} 分钟）-> 解除配额阻塞`);
     }
@@ -869,6 +875,8 @@ export class AccountPool {
       a.streaks = {};
       a.cooldownUntil = 0;
       a.autoDisabledAt = 0;   // 重新导入/刷新凭据 = 全新机会
+      a.last429At = 0;
+      a.lastRateLimitAt = 0;
       this.save();
       return { account: a, created: false };
     }
@@ -939,6 +947,8 @@ export class AccountPool {
       a.cooldownUntil = 0;
       a.failStreak = 0;
       a.streaks = {};
+      a.last429At = 0;
+      a.lastRateLimitAt = 0;
       if (a.stats) a.stats.lastError = '';
     }
     if (typeof patch.cooldownUntil === 'number') {
@@ -947,6 +957,8 @@ export class AccountPool {
         a.cooldownUntil = 0;
         a.failStreak = 0;
         a.streaks = {};
+        a.last429At = 0;
+        a.lastRateLimitAt = 0;
         if (a.stats) a.stats.lastError = '';
       } else {
         a.cooldownUntil = Math.max(patch.cooldownUntil, a.retryAfterUntil || 0);
@@ -977,6 +989,8 @@ export class AccountPool {
         }
         a.failStreak = 0;
         a.streaks = {};
+        a.last429At = 0;
+        a.lastRateLimitAt = 0;
         if (includeExhausted) {
           a.exhaustedUntil = 0;
           a.exhaustedReason = '';
@@ -1046,12 +1060,14 @@ export class AccountPool {
           a.retryAfterUntil = 0;
           a.failStreak = 0;
           a.streaks = {};
+          a.last429At = 0;
+          a.lastRateLimitAt = 0;
         } else {
           a.retryAfterUntil = Math.max(a.retryAfterUntil || 0, mem.retryAfterUntil || 0);
           a.cooldownUntil = Math.max(a.cooldownUntil || 0, mem.cooldownUntil || 0, a.retryAfterUntil);
+          if (mem.last429At) a.last429At = Math.max(a.last429At || 0, mem.last429At);
+          if (mem.lastRateLimitAt) a.lastRateLimitAt = Math.max(a.lastRateLimitAt || 0, mem.lastRateLimitAt);
         }
-        if (mem.last429At) a.last429At = Math.max(a.last429At || 0, mem.last429At);
-        if (mem.lastRateLimitAt) a.lastRateLimitAt = Math.max(a.lastRateLimitAt || 0, mem.lastRateLimitAt);
       }
       if (mergedAny) {
         try { this.save(); } catch { this.scheduleSave(1000); }

@@ -32,6 +32,8 @@ import {
   openCommittedStream,
   sseResponse,
   collectMessage,
+  normalizeUpstreamError,
+  prepareContextBody,
 } from './src/stream.mjs';
 import { createHostedToolkit } from './src/hosted/hosted.mjs';
 import { wrapRunWithHostedTools } from './src/hosted/tool-loop.mjs';
@@ -107,7 +109,7 @@ const DEFAULTS = {
   // Cloudflare challenge 连续触发阈值（达到后进入全池退避期）
   cfStormThreshold: 5,
   // 每个账号的并发上限（magpie.maxConcurrency 同义）
-  maxConcurrency: 2,
+  maxConcurrency: 1,
   // 同一会话连续纯文本对话复用上游对话
   reuseConversation: false,
   reuseTtlMs: 5 * 60 * 1000,
@@ -153,34 +155,113 @@ async function readBody(req, init) {
     return '';
   }
   if (typeof raw === 'string') return raw;
-  if (raw instanceof Uint8Array) return new TextDecoder().decode(raw);
-  if (raw instanceof ArrayBuffer) return new TextDecoder().decode(new Uint8Array(raw));
+  if (raw instanceof Uint8Array) return new TextDecoder('utf-8').decode(raw);
+  if (raw instanceof ArrayBuffer) return new TextDecoder('utf-8').decode(new Uint8Array(raw));
   if (typeof raw.getReader === 'function' || typeof raw.pipe === 'function' ||
       (typeof ReadableStream !== 'undefined' && raw instanceof ReadableStream)) {
     if (typeof raw.getReader === 'function') {
       const reader = raw.getReader();
+      const decoder = new TextDecoder('utf-8');
       const chunks = [];
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(typeof value === 'string' ? value : new TextDecoder().decode(value));
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (typeof value === 'string') {
+            const tail = decoder.decode();
+            if (tail) chunks.push(tail);
+            chunks.push(value);
+          } else if (value != null) {
+            chunks.push(decoder.decode(value, { stream: true }));
+          }
+        }
+        const tail = decoder.decode();
+        if (tail) chunks.push(tail);
+      } finally {
+        try { reader.releaseLock(); } catch {}
       }
       return chunks.join('');
     }
+    const decoder = new TextDecoder('utf-8');
     const chunks = [];
     for await (const chunk of raw) {
-      chunks.push(typeof chunk === 'string' ? chunk : new TextDecoder().decode(chunk));
+      if (typeof chunk === 'string') {
+        const tail = decoder.decode();
+        if (tail) chunks.push(tail);
+        chunks.push(chunk);
+      } else if (chunk != null) {
+        chunks.push(decoder.decode(chunk, { stream: true }));
+      }
     }
+    const tail = decoder.decode();
+    if (tail) chunks.push(tail);
     return chunks.join('');
   }
   if (typeof raw[Symbol.asyncIterator] === 'function') {
+    const decoder = new TextDecoder('utf-8');
     const chunks = [];
     for await (const chunk of raw) {
-      chunks.push(typeof chunk === 'string' ? chunk : new TextDecoder().decode(chunk));
+      if (typeof chunk === 'string') {
+        const tail = decoder.decode();
+        if (tail) chunks.push(tail);
+        chunks.push(chunk);
+      } else if (chunk != null) {
+        chunks.push(decoder.decode(chunk, { stream: true }));
+      }
     }
+    const tail = decoder.decode();
+    if (tail) chunks.push(tail);
     return chunks.join('');
   }
   return String(raw);
+}
+
+function appendAnthropicSystem(system, extraText) {
+  if (!extraText) return system;
+  if (system == null || system === '') return extraText;
+  if (typeof system === 'string') return `${system}\n\n${extraText}`;
+  if (Array.isArray(system)) return [...system, { type: 'text', text: extraText }];
+  return system;
+}
+
+function normalizeAnthropicRequest(body) {
+  const outFmt = body.output_config?.format || body.output_format;
+  const toolChoice = body.tool_choice;
+  const tcType = typeof toolChoice === 'string' ? toolChoice : toolChoice?.type;
+  let system = body.system;
+  let tools = body.tools;
+
+  if (outFmt && outFmt.type === 'json_schema') {
+    system = appendAnthropicSystem(
+      system,
+      'Respond with a single valid JSON value only — no markdown fences, no prose. ' +
+      `It must match this JSON Schema${outFmt.name ? ` (${outFmt.name})` : ''}:\n` +
+      JSON.stringify(outFmt.schema || {}),
+    );
+  } else if (outFmt && outFmt.type === 'json_object') {
+    system = appendAnthropicSystem(
+      system,
+      'Respond with a single valid JSON value only — no markdown fences, no prose.',
+    );
+  }
+
+  if (tcType === 'none') {
+    tools = undefined;
+  } else if (tcType === 'tool' && typeof toolChoice?.name === 'string' && toolChoice.name.trim()) {
+    system = appendAnthropicSystem(system, `You MUST call the tool "${toolChoice.name.trim()}" to respond.`);
+  } else if (tcType === 'any') {
+    system = appendAnthropicSystem(system, 'You MUST call at least one of the declared tools to respond.');
+  }
+
+  const isStructuredOutput = Boolean(outFmt && (outFmt.type === 'json_schema' || outFmt.type === 'json_object'));
+  const skipHostedTools =
+    tcType === 'none' ||
+    tcType === 'tool' ||
+    (Array.isArray(body.tools) && body.tools.length === 0) ||
+    isStructuredOutput;
+  const disableToolCorrection = tcType === 'none' || isStructuredOutput;
+
+  return { system, tools, tcType, outFmt, skipHostedTools, disableToolCorrection };
 }
 
 function errorWithStatus(e) {
@@ -202,7 +283,7 @@ function isAbortLike(e) {
  * （429 换号、401 要求重登、403 冷却、502/503 瞬时/退避重试）。
  */
 function anthropicErrorResponse(e) {
-  const err = errorWithStatus(e);
+  const err = errorWithStatus(normalizeUpstreamError(e));
   const raw = Number.isFinite(+err.status) && +err.status >= 400 ? Math.min(599, Math.floor(+err.status)) : 502;
   // 按错误类别决定 magpie 的换号语义，而不是照搬上游状态码：
   //  - challenge / cf_storm（Cloudflare）：503，提示风控退避或换账号
@@ -232,6 +313,8 @@ function anthropicErrorResponse(e) {
     headers['Retry-After'] = String(Math.max(1, Math.ceil((until - now) / 1000)));
   } else if (err.kind === 'concurrency') {
     headers['Retry-After'] = '5';
+  } else if (status === 429) {
+    headers['Retry-After'] = '15';
   }
   return new Response(JSON.stringify({
     type: 'error',
@@ -326,7 +409,7 @@ async function ClaudeFreeWebPlugin(input, options = {}) {
    * 完整推理管线：Anthropic Messages 内部体 -> 上游 -> 事件流。
    * 返回 { events, ctx, upBody, model }；预输出失败直接抛错。
    */
-  async function buildRun(secret, internalBody, { signal, metadata, curOpts, tk, reuseTurn = null }) {
+  async function buildRun(secret, internalBody, { signal, metadata, curOpts, tk, reuseTurn = null, includeSkills = true }) {
     const optsNow = curOpts || currentOptions();
     const toolkitNow = tk || getToolkit(optsNow);
     const acct = makeAccount(secret, {
@@ -338,7 +421,9 @@ async function ClaudeFreeWebPlugin(input, options = {}) {
     // 批量导入时保存了 org，直接使用；否则 ensureOrg 会自动发现并缓存
     if (metadata?.org && typeof metadata.org === 'string') acct.org = metadata.org;
     let skillsSection = '';
-    try { skillsSection = await toolkitNow.promptSection(); } catch { /* 技能索引失败不阻断 */ }
+    if (includeSkills) {
+      try { skillsSection = await toolkitNow.promptSection(); } catch { /* 技能索引失败不阻断 */ }
+    }
     const runOptions = {
       ...optsNow,
       timezone: optsNow.timezone || process.env.TZ || undefined,
@@ -353,7 +438,17 @@ async function ClaudeFreeWebPlugin(input, options = {}) {
       reuseTurn,
     });
     const declaredToolNames = (upBody.tools || []).map(t => t?.name).filter(Boolean);
-    const eventsOut = postProcessEvents(events, { declaredToolNames, modelName: model, ctx, signal });
+    const thinkingDisabled = Boolean(
+      internalBody?.thinking?.type === 'disabled' ||
+      (typeof internalBody?.reasoning_effort === 'string' && /^(none|off)$/i.test(internalBody.reasoning_effort.trim()))
+    );
+    const eventsOut = postProcessEvents(events, {
+      declaredToolNames,
+      modelName: model,
+      ctx,
+      signal,
+      thinkingDisabled,
+    });
     return { events: eventsOut, ctx, upBody, model, release: () => {} };
   }
 
@@ -366,21 +461,26 @@ async function ClaudeFreeWebPlugin(input, options = {}) {
     const body = parsed.body;
     const curOpts = currentOptions();
     const model = mapModel(body.model);
+    const { system, tools } = normalizeAnthropicRequest(body);
     const internal = {
       model: body.model,
       thinking: body.thinking,
       effort: body.output_config?.effort,
       reasoning_effort: body.reasoning_effort,
-      system: body.system,
+      system,
       messages: body.messages.flatMap(messageToChat),
-      tools: body.tools,
+      tools,
     };
-    const upBody = buildUpstreamBody(internal, model, {
+    const { body: prepared, pruneEnabled, pruneMaxChars, pruneKeepRecent } = prepareContextBody(internal, {
+      ...curOpts,
+      _silent: true,
+    });
+    const upBody = buildUpstreamBody(prepared, model, {
       tz: curOpts.timezone || process.env.TZ || undefined,
       effortDefault: curOpts.effort,
-      pruneEnabled: curOpts.pruneContext !== false,
-      pruneMaxChars: curOpts.pruneMaxToolChars,
-      pruneKeepRecent: curOpts.pruneKeepRecentTools,
+      pruneEnabled,
+      pruneMaxChars,
+      pruneKeepRecent,
     });
     return new Response(JSON.stringify({ input_tokens: estimateInputTokens(upBody) }), {
       status: 200,
@@ -428,15 +528,20 @@ async function ClaudeFreeWebPlugin(input, options = {}) {
       if (headerEffort === 'none' || headerEffort === 'off') {
         effort = undefined;
         reasoningEffort = headerEffort;
-        thinking = undefined;
+        thinking = { type: 'disabled' };
       } else if (headerEffort === 'minimal') {
         effort = 'low';
       } else if (EFFORTS.has(headerEffort)) {
         effort = headerEffort;
       }
     }
+    const thinkingDisabled = Boolean(
+      thinking?.type === 'disabled' ||
+      (typeof reasoningEffort === 'string' && /^(none|off)$/i.test(reasoningEffort.trim()))
+    );
 
     const isStream = body.stream === true;
+    const { system, tools, skipHostedTools, disableToolCorrection } = normalizeAnthropicRequest(body);
 
     // Anthropic Messages -> 内部 Chat 消息（tool_use/tool_result 展开为 tool_calls/tool 消息）
     const internal = {
@@ -445,9 +550,9 @@ async function ClaudeFreeWebPlugin(input, options = {}) {
       thinking,
       effort,
       reasoning_effort: reasoningEffort,
-      system: body.system,
+      system,
       messages: body.messages.flatMap(messageToChat),
-      tools: body.tools,
+      tools,
     };
 
     // 先记录客户端自己声明的工具名（在追加托管工具之前）：即便后续注入失败，
@@ -459,7 +564,7 @@ async function ClaudeFreeWebPlugin(input, options = {}) {
     // 托管工具声明并入（客户端同名或末段同名工具优先，防覆盖）
     let hosted = null;
     let hostedDecls = [];
-    if (tk.enabled) {
+    if (tk.enabled && !skipHostedTools) {
       hosted = tk;
       try {
         hostedDecls = await hosted.declarations();
@@ -468,13 +573,15 @@ async function ClaudeFreeWebPlugin(input, options = {}) {
         hostedDecls = [];
       }
       const lastSeg = (n) => {
-        const i = n.lastIndexOf('__');
-        return (i >= 0 ? n.slice(i + 2) : n).toLowerCase();
+        const s = String(n || '');
+        const i = s.lastIndexOf('__');
+        return (i >= 0 ? s.slice(i + 2) : s).toLowerCase();
       };
       const existingSegs = new Set([...clientToolNames].map(lastSeg));
       const merged = [...(internal.tools || [])];
       let dropped = 0;
       for (const d of hostedDecls) {
+        if (!d || typeof d.name !== 'string' || !d.name) continue;
         if (clientToolNames.has(d.name) || existingSegs.has(lastSeg(d.name))) {
           dropped++;
           continue;
@@ -494,16 +601,31 @@ async function ClaudeFreeWebPlugin(input, options = {}) {
       hasImages: collectImages(internal).length > 0,
     });
 
-    const first = await buildRun(secret, internal, { signal, metadata, curOpts, tk, reuseTurn });
+    const first = await buildRun(secret, internal, {
+      signal,
+      metadata,
+      curOpts,
+      tk,
+      reuseTurn,
+      includeSkills: !skipHostedTools,
+    });
 
-    const allowToolCorrection = clientToolNames.size > 0 && body.tool_choice?.type !== 'none';
+    const allowToolCorrection = clientToolNames.size > 0 && !disableToolCorrection;
     let finalEvents = first.events;
     if (hosted?.enabled || allowToolCorrection) {
       // tool-loop 约定 run.events 是返回生成器的函数，rerun 结果同样要包一层
       const asRun = (r) => ({ ...r, events: () => r.events });
       const wrapped = wrapRunWithHostedTools(asRun(first), {
-        rerun: async (nextBody) => asRun(await buildRun(secret, nextBody, { signal, metadata, curOpts, tk })),
-        execute: (name, args, info) => (hosted?.enabled ? hosted.execute(name, args, info) : Promise.resolve(null)),
+        rerun: async (nextBody) => asRun(await buildRun(secret, nextBody, {
+          signal,
+          metadata,
+          curOpts,
+          tk,
+          includeSkills: !skipHostedTools,
+        })),
+        execute: (name, args, info) => (hosted?.enabled
+          ? hosted.execute(name, args, { ...(info || {}), signal })
+          : Promise.resolve(null)),
         isHosted: (name) => Boolean(hosted?.enabled && !clientToolNames.has(name) && hosted.isHosted(name)),
         body: internal,
         ctx: { _tools: first.upBody?.tools || [] },
@@ -519,7 +641,7 @@ async function ClaudeFreeWebPlugin(input, options = {}) {
       // 非流式：消费完整事件流；任何失败在返回前抛出/转换
       let message;
       try {
-        message = await collectMessage(finalEvents, { model: first.model, signal });
+        message = await collectMessage(finalEvents, { model: first.model, signal, thinkingDisabled });
       } catch (e) {
         if (isAbortLike(e)) throw e;
         return anthropicErrorResponse(e);
@@ -535,6 +657,7 @@ async function ClaudeFreeWebPlugin(input, options = {}) {
       maxBuffered: 8192,
       commitOnThinking: curOpts.commitOnThinking === true,
       maxWaitMs: Number.isFinite(+curOpts.commitWaitMs) ? Math.max(0, +curOpts.commitWaitMs) : DEFAULTS.commitWaitMs,
+      signal,
     });
     if (!state.ok) {
       if (isAbortLike(state.error)) throw state.error;
@@ -787,10 +910,24 @@ async function ClaudeFreeWebPlugin(input, options = {}) {
       },
     },
 
-    tool: createMagpieWebTools({
-      allowedFetchHosts: initOpts.allowedFetchHosts,
-      proxy: initOpts.proxy,
-    }),
+    tool: (() => {
+      const baseTools = createMagpieWebTools();
+      const wrapDynamic = (toolName) => ({
+        ...baseTools[toolName],
+        async execute(args, ctx) {
+          const curOpts = currentOptions();
+          const liveTools = createMagpieWebTools({
+            allowedFetchHosts: curOpts.allowedFetchHosts,
+            proxy: curOpts.proxy,
+          });
+          return liveTools[toolName].execute(args, ctx);
+        },
+      });
+      return {
+        web_search: wrapDynamic('web_search'),
+        web_fetch: wrapDynamic('web_fetch'),
+      };
+    })(),
 
     provider: {
       id: PROVIDER_ID,

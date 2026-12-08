@@ -122,24 +122,64 @@ export function createConversationReuseStore({ ttlMs = 5 * 60 * 1000, maxEntries
     }
 
     // 单写者同步认领：命中即从 Map 删除，避免并发或回退产生分叉复用
+    const now = Date.now();
     const cached = continuations.get(parentKey);
     continuations.delete(parentKey);
-    const parent = cached && Date.now() - cached.at <= ttlMs ? cached : null;
+    let parent = cached && (cached.expiresAt != null ? cached.expiresAt > now : now - cached.at <= ttlMs)
+      ? cached
+      : null;
 
     const reply = createHash('sha256');
     let uuid;
+    let lastAssistantUuid = null;
     let textBlock = false;
     let valid = true;
     let ended = false;
     let normalStop = false;
+    let hasOutput = false;
     let saved = false;
+    let discarded = false;
+    let restored = false;
 
     return {
-      parent,
+      get parent() {
+        return parent;
+      },
+      get hasOutput() {
+        return hasOutput;
+      },
+      get lastAssistantUuid() {
+        return lastAssistantUuid;
+      },
       observe(ev) {
-        if (!valid || saved || !ev || typeof ev !== 'object') return;
+        if (!ev || typeof ev !== 'object') return;
+        if (ev.type === 'content_block_start') {
+          const b = ev.content_block;
+          if (b?.type === 'tool_use' || (b?.type === 'text' && b.text) || (b?.type === 'thinking' && b.thinking)) {
+            hasOutput = true;
+          }
+        } else if (ev.type === 'content_block_delta') {
+          const d = ev.delta;
+          if (
+            (d?.type === 'text_delta' && d.text) ||
+            (d?.type === 'input_json_delta' && d.partial_json) ||
+            (d?.type === 'thinking_delta' && d.thinking) ||
+            (d?.type === 'thinking_summary_delta' && d.summary?.summary)
+          ) {
+            hasOutput = true;
+          }
+        } else if (ev.type === 'message_stop') {
+          hasOutput = true;
+        }
+        if (ev.type === 'message_start' && typeof ev.message?.uuid === 'string' && ev.message.uuid) {
+          lastAssistantUuid = ev.message.uuid;
+        }
+
+        if (!valid || saved || discarded) return;
         if (ev.type === 'message_start') {
-          uuid = ev.message?.uuid;
+          if (typeof ev.message?.uuid === 'string' && ev.message.uuid) {
+            uuid = ev.message.uuid;
+          }
         } else if (ev.type === 'content_block_start') {
           const b = ev.content_block;
           if (textBlock || b?.type !== 'text' || typeof (b?.text ?? '') !== 'string') {
@@ -160,18 +200,42 @@ export function createConversationReuseStore({ ttlMs = 5 * 60 * 1000, maxEntries
           ended = true;
         }
       },
+      clearParent() {
+        parent = null;
+      },
+      restore() {
+        if (saved || discarded || restored || hasOutput || !parent) return false;
+        restored = true;
+        const ts = Date.now();
+        const alive = parent.expiresAt != null ? parent.expiresAt > ts : ts - parent.at <= ttlMs;
+        if (!alive) return false;
+        if (!continuations.has(parentKey)) {
+          continuations.set(parentKey, parent);
+          while (continuations.size > maxEntries) {
+            continuations.delete(continuations.keys().next().value);
+          }
+          return true;
+        }
+        return false;
+      },
+      discard() {
+        discarded = true;
+        parent = null;
+      },
       save(convId) {
-        if (saved || !valid || !textBlock || !normalStop || !ended || typeof uuid !== 'string' || !uuid || !convId) {
-          return;
+        if (discarded || saved || !valid || !textBlock || !normalStop || !ended || typeof uuid !== 'string' || !uuid || !convId) {
+          return false;
         }
         saved = true;
         append('assistant', reply.digest('hex'));
         const key = history.digest('hex');
+        const savedAt = Date.now();
         continuations.delete(key);
-        continuations.set(key, { conv_id: convId, parent_uuid: uuid, at: Date.now() });
+        continuations.set(key, { conv_id: convId, parent_uuid: uuid, at: savedAt, expiresAt: savedAt + ttlMs });
         while (continuations.size > maxEntries) {
           continuations.delete(continuations.keys().next().value);
         }
+        return true;
       },
     };
   }

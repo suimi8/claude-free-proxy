@@ -141,12 +141,23 @@ export function estimateOverheadTokens({ system, tools, functions } = {}) {
  * @param {number} idx
  * @returns {boolean}
  */
+function isToolResultOnlyUserMessage(msg) {
+  return Boolean(
+    msg
+    && typeof msg === 'object'
+    && msg.role === 'user'
+    && Array.isArray(msg.content)
+    && msg.content.length > 0
+    && msg.content.every(b => b && typeof b === 'object' && b.type === 'tool_result')
+  );
+}
+
 function hasFollowingToolMessage(messages, idx) {
   for (let j = idx + 1; j < messages.length; j++) {
     const next = messages[j];
     if (!next || typeof next !== 'object') continue;
     if (next.role === 'system' || next.role === 'developer') continue;
-    return next.role === 'tool' || next.role === 'function';
+    return next.role === 'tool' || next.role === 'function' || isToolResultOnlyUserMessage(next);
   }
   return false;
 }
@@ -160,6 +171,7 @@ function hasFollowingToolMessage(messages, idx) {
  */
 function isAssistantToolStep(m, idx, messages) {
   if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) return true;
+  if (m.function_call && typeof m.function_call === 'object') return true;
   if (Array.isArray(m.content) && m.content.some(b => b && b.type === 'tool_use')) return true;
   return hasFollowingToolMessage(messages, idx);
 }
@@ -192,18 +204,25 @@ export function computeTurnDistances(messages) {
     }
 
     if (role === 'user') {
-      // 若无 assistant 消息（如纯 user 消息列表测试），每条 user 视为独立一轮；
-      // 若存在 assistant 交互，连续的 user 消息属于同一交互轮次（如图片与文字拆开发送）
-      if (!hasAssistant || prevRole !== 'user' || currentTurn === -1) {
-        currentTurn++;
+      if (isToolResultOnlyUserMessage(m)) {
+        // Anthropic 纯 tool_result user 消息隶属前一个 assistant 工具步，不重复递增轮次
+        if (currentTurn === -1) currentTurn = 0;
+        prevRole = 'tool_result';
+        turns[i] = currentTurn;
+      } else {
+        // 若无 assistant 消息（如纯 user 消息列表测试），每条 user 视为独立一轮；
+        // 若存在 assistant 交互，连续的 user 消息属于同一交互轮次（如图片与文字拆开发送）
+        if (!hasAssistant || prevRole !== 'user' || currentTurn === -1) {
+          currentTurn++;
+        }
+        prevRole = 'user';
+        turns[i] = currentTurn;
       }
-      prevRole = 'user';
-      turns[i] = currentTurn;
     } else if (role === 'assistant') {
       if (currentTurn === -1) {
         currentTurn = 0;
       } else if (prevRole !== 'user' && isAssistantToolStep(m, i, messages)) {
-        // 连续 assistant -> tool 托管工具循环（中间无新 user 消息）也按轮推进，避免历史 toolResult turnDist 恒为 0
+        // 连续 assistant -> tool / tool_result 托管或客户端工具循环按轮递增，确保长循环旧结果可被剪枝
         currentTurn++;
       }
       prevRole = 'assistant';
@@ -729,11 +748,57 @@ function partitionHistoryUnits(convMsgs) {
   return units;
 }
 
+function buildTruncatedJsonObject(raw, maxChars) {
+  let cap = Math.max(0, maxChars - 36);
+  let obj = cap > 0 ? { _truncated: true, preview: raw.slice(0, cap) } : { _truncated: true };
+  let serialized = JSON.stringify(obj);
+  while (serialized.length > maxChars && cap > 0) {
+    const excess = serialized.length - maxChars;
+    cap = Math.max(0, cap - Math.max(8, Math.ceil(excess / 2) + 4));
+    obj = cap > 0 ? { _truncated: true, preview: raw.slice(0, cap) } : { _truncated: true };
+    serialized = JSON.stringify(obj);
+  }
+  return { obj, serialized };
+}
+
+function shrinkToolCallArguments(orig, maxChars) {
+  if (typeof orig !== 'string' || orig.length <= maxChars) return orig;
+  const trimmed = orig.trim();
+  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+    try {
+      const parsed = JSON.parse(orig);
+      for (const ratio of [0.8, 0.45]) {
+        const jsonCap = Math.max(40, Math.floor(maxChars * ratio));
+        const candidate = JSON.stringify(pruneJsonObject(parsed, { maxChars: jsonCap, headLines: 3, tailLines: 3 }));
+        if (candidate && candidate.length <= maxChars && candidate.length < orig.length) {
+          return candidate;
+        }
+      }
+    } catch {
+      // 非法 JSON 走安全 JSON 包装兜底
+    }
+  }
+  const { serialized } = buildTruncatedJsonObject(orig, maxChars);
+  return serialized.length < orig.length ? serialized : orig;
+}
+
+function shrinkToolUseInput(input, maxChars) {
+  if (!input || typeof input !== 'object') return input;
+  const raw = safeJsonStringify(input);
+  if (raw.length <= maxChars) return input;
+  for (const ratio of [0.8, 0.45]) {
+    const jsonCap = Math.max(40, Math.floor(maxChars * ratio));
+    const pruned = pruneJsonObject(input, { maxChars: jsonCap, headLines: 3, tailLines: 3 });
+    const len = safeJsonStringify(pruned).length;
+    if (len <= maxChars && len < raw.length) return pruned;
+  }
+  const { obj, serialized } = buildTruncatedJsonObject(raw, maxChars);
+  return serialized.length < raw.length ? obj : input;
+}
+
 function pruneOldToolCallArgs(messages, { keepRecentTurns = 2, maxChars = 500 } = {}) {
   if (!Array.isArray(messages) || messages.length === 0) return messages;
   const turnDistances = computeTurnDistances(messages);
-  const jsonMaxChars = Math.max(200, Math.floor(maxChars * 0.6));
-  const jsonOpts = { maxChars: jsonMaxChars, headLines: 3, tailLines: 3 };
 
   return messages.map((m, idx) => {
     if (!m || typeof m !== 'object' || m.role !== 'assistant' || turnDistances[idx] < keepRecentTurns) {
@@ -747,23 +812,8 @@ function pruneOldToolCallArgs(messages, { keepRecentTurns = 2, maxChars = 500 } 
         if (!tc?.function || typeof tc.function.arguments !== 'string' || tc.function.arguments.length <= maxChars) {
           return tc;
         }
-        const orig = tc.function.arguments;
-        let shortened = null;
-        const trimmed = orig.trim();
-        if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
-          try {
-            const parsed = JSON.parse(orig);
-            const candidate = JSON.stringify(pruneJsonObject(parsed, jsonOpts));
-            if (candidate && candidate.length < orig.length) shortened = candidate;
-          } catch {
-            // 非法 JSON 走纯文本折行兜底
-          }
-        }
-        if (!shortened) {
-          const lineFolded = pruneLines(orig, 3, 3, jsonMaxChars);
-          if (lineFolded && lineFolded.length < orig.length) shortened = lineFolded;
-        }
-        if (!shortened) return tc;
+        const shortened = shrinkToolCallArguments(tc.function.arguments, maxChars);
+        if (!shortened || shortened === tc.function.arguments) return tc;
         return { ...tc, function: { ...tc.function, arguments: shortened } };
       });
       if (nextCalls.some((c, k) => c !== m.tool_calls[k])) {
@@ -775,10 +825,8 @@ function pruneOldToolCallArgs(messages, { keepRecentTurns = 2, maxChars = 500 } 
     if (Array.isArray(m.content)) {
       const nextContent = m.content.map(b => {
         if (!b || b.type !== 'tool_use' || !b.input || typeof b.input !== 'object') return b;
-        const rawLen = safeJsonStringify(b.input).length;
-        if (rawLen <= maxChars) return b;
-        const prunedInput = pruneJsonObject(b.input, jsonOpts);
-        if (safeJsonStringify(prunedInput).length >= rawLen) return b;
+        const prunedInput = shrinkToolUseInput(b.input, maxChars);
+        if (prunedInput === b.input) return b;
         return { ...b, input: prunedInput };
       });
       if (nextContent.some((c, k) => c !== m.content[k])) {
@@ -968,7 +1016,14 @@ function shrinkSingleMessage(msg, charCap) {
   if (!msg || typeof msg !== 'object') return msg;
   const copy = { ...msg };
   if (typeof msg.content === 'string' && msg.content.length > charCap) {
-    copy.content = foldPlainText(msg.content, 3, 3, charCap);
+    if (msg.role === 'tool' || msg.role === 'function') {
+      const pruned = pruneToolContent(msg.content, { maxChars: charCap, headLines: 3, tailLines: 3 });
+      copy.content = (typeof pruned === 'string' && pruned.length <= charCap)
+        ? pruned
+        : foldPlainText(typeof pruned === 'string' ? pruned : msg.content, 3, 3, charCap);
+    } else {
+      copy.content = foldPlainText(msg.content, 3, 3, charCap);
+    }
   } else if (Array.isArray(msg.content)) {
     copy.content = msg.content.map(b => {
       if (typeof b === 'string' && b.length > charCap) return foldPlainText(b, 3, 3, charCap);
@@ -978,6 +1033,10 @@ function shrinkSingleMessage(msg, charCap) {
       }
       if (b.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.length > charCap) {
         return { ...b, thinking: foldPlainText(b.thinking, 2, 2, charCap) };
+      }
+      if (b.type === 'tool_use' && b.input && typeof b.input === 'object') {
+        const prunedInput = shrinkToolUseInput(b.input, charCap);
+        if (prunedInput !== b.input) return { ...b, input: prunedInput };
       }
       if (b.type === 'tool_result') {
         const nextToolContent = pruneToolContent(b.content, { maxChars: charCap, headLines: 3, tailLines: 3 });
@@ -989,8 +1048,14 @@ function shrinkSingleMessage(msg, charCap) {
   if (Array.isArray(msg.tool_calls)) {
     copy.tool_calls = msg.tool_calls.map(tc => {
       if (!tc?.function || typeof tc.function.arguments !== 'string' || tc.function.arguments.length <= charCap) return tc;
-      return { ...tc, function: { ...tc.function, arguments: foldPlainText(tc.function.arguments, 2, 2, charCap) } };
+      return { ...tc, function: { ...tc.function, arguments: shrinkToolCallArguments(tc.function.arguments, charCap) } };
     });
+  }
+  if (msg.function_call && typeof msg.function_call === 'object' && typeof msg.function_call.arguments === 'string' && msg.function_call.arguments.length > charCap) {
+    copy.function_call = {
+      ...msg.function_call,
+      arguments: shrinkToolCallArguments(msg.function_call.arguments, charCap),
+    };
   }
   return copy;
 }
@@ -998,7 +1063,7 @@ function shrinkSingleMessage(msg, charCap) {
 function shrinkUnitToBudget(unit, budgetTokens) {
   if (estimateMessagesTokens(unit) <= budgetTokens) return unit;
   let best = unit;
-  for (const cap of [2400, 1200, 600, 300, 200]) {
+  for (const cap of [2400, 1200, 600, 300, 200, 120]) {
     best = unit.map(m => shrinkSingleMessage(m, cap));
     if (estimateMessagesTokens(best) <= budgetTokens) return best;
   }
@@ -1141,16 +1206,57 @@ export function compactContextToBudget(messages, options = {}) {
   let droppedMessages = 0;
   if (droppedUnits.length > 0) {
     for (const u of droppedUnits) droppedMessages += u.length;
-    const digestChars = Math.min(2400, digestBudgetTokens * 3);
+    let digestChars = Math.min(2400, digestBudgetTokens * 3);
     digestMsg = { role: 'user', content: buildCompactedDigest(droppedUnits, digestChars) };
+    // CJK 字符按 1 char ≈ 1 token 计费，超预算时继续收紧摘要长度以严守 maxContextTokens
+    while (estimateMessageTokens(digestMsg) > digestBudgetTokens && digestChars > 96) {
+      digestChars = Math.max(96, Math.floor(digestChars * 0.7));
+      digestMsg = { role: 'user', content: buildCompactedDigest(droppedUnits, digestChars) };
+    }
   }
 
   const keptTailMsgs = keptTailUnits.flat();
+  const mergeUserMsgs = (a, b) => {
+    const toContentBlocks = (content) => {
+      if (Array.isArray(content)) return content;
+      if (typeof content === 'string') return content ? [{ type: 'text', text: content }] : [];
+      if (content == null) return [];
+      return [{ type: 'text', text: safeJsonStringify(content) }];
+    };
+    if (typeof a.content === 'string' && typeof b.content === 'string') {
+      return {
+        ...a,
+        content: a.content && b.content ? `${a.content}\n\n${b.content}` : (a.content || b.content),
+      };
+    }
+    return {
+      ...a,
+      content: [...toContentBlocks(a.content), ...toContentBlocks(b.content)],
+    };
+  };
+
+  let headMsgs = [...firstUserMsgs];
+  let tailMsgs = [...keptTailMsgs];
+  if (digestMsg) {
+    if (headMsgs.length > 0) {
+      // 保留首条 user 与摘要为独立消息，同时避免相邻两个 role: 'user'
+      headMsgs.push({ ...digestMsg, role: 'assistant' });
+    } else if (tailMsgs[0]?.role === 'user') {
+      tailMsgs[0] = mergeUserMsgs(digestMsg, tailMsgs[0]);
+    } else {
+      headMsgs.push(digestMsg);
+    }
+  } else {
+    while (headMsgs.length > 0 && headMsgs[headMsgs.length - 1]?.role === 'user' && tailMsgs[0]?.role === 'user') {
+      headMsgs[headMsgs.length - 1] = mergeUserMsgs(headMsgs[headMsgs.length - 1], tailMsgs[0]);
+      tailMsgs = tailMsgs.slice(1);
+    }
+  }
+
   const finalMsgs = [
     ...systemMsgs,
-    ...firstUserMsgs,
-    ...(digestMsg ? [digestMsg] : []),
-    ...keptTailMsgs,
+    ...headMsgs,
+    ...tailMsgs,
   ];
   const afterTokens = estimateMessagesTokens(finalMsgs) + overheadTokens;
 

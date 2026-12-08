@@ -57,11 +57,24 @@ export function parseLimitReason(text) {
   return m ? m[1] : '';
 }
 
-export function classify(status, text) {
+function getHeader(headers, name) {
+  if (!headers || typeof headers !== 'object') return null;
+  if (typeof headers.get === 'function') return headers.get(name);
+  const target = name.toLowerCase();
+  if (Object.hasOwn(headers, name)) return headers[name];
+  if (Object.hasOwn(headers, target)) return headers[target];
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === target) return v;
+  }
+  return null;
+}
+
+export function classify(status, text, headers = null) {
   if ((status === 403 || status === 401) && /"error_code"\s*:\s*"account_session_invalid"/.test(text || '')) {
     return { kind: 'session_invalid', retryable: false };
   }
-  if (isChallenge(text)) return { kind: 'challenge', retryable: true };
+  const cfMitigated = String(getHeader(headers, 'cf-mitigated') ?? '').toLowerCase() === 'challenge';
+  if (cfMitigated || isChallenge(text)) return { kind: 'challenge', retryable: true };
   if (status === 429) {
     if (/resetsAt\\?":\s*null/.test(text || '')) return { kind: 'concurrency', retryable: true };
     if (/resetsAt\\?":\s*\d+/.test(text || '')) {
@@ -88,6 +101,8 @@ export function clientGoneError() {
   });
 }
 
+const MAX_RATE_LIMIT_RESET_WINDOW_MS = 24 * 60 * 60 * 1000;
+
 export function parseRetryAfter(value, now = Date.now()) {
   if (typeof value === 'number') {
     return Number.isFinite(value) && value >= 0 ? Math.ceil(now + value * 1000) : undefined;
@@ -99,12 +114,65 @@ export function parseRetryAfter(value, now = Date.now()) {
   return Number.isSafeInteger(until) && Math.abs(until) <= 8.64e15 ? Math.max(now, until) : undefined;
 }
 
-export function upstreamError(msg, status, text, retryAfter = null) {
-  const { kind, retryable, resetsAt, reason } = classify(status, text);
+export function parseRateLimitReset(value, now = Date.now()) {
+  if (value == null) return undefined;
+  let until = NaN;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value < 0 || value >= 1e15) return undefined;
+    if (value >= 1e12) until = Math.ceil(value);
+    else if (value >= 1e9) until = Math.ceil(value * 1000);
+    else if (value <= 86400) until = now + Math.ceil(value * 1000);
+    else return undefined;
+  } else if (typeof value === 'string') {
+    const text = value.trim();
+    if (!text) return undefined;
+    if (/^\d+(?:\.\d+)?$/.test(text)) {
+      const n = Number(text);
+      if (!Number.isFinite(n) || n < 0 || n >= 1e15) return undefined;
+      if (n >= 1e12) until = Math.ceil(n);
+      else if (n >= 1e9) until = Math.ceil(n * 1000);
+      else if (n <= 86400) until = now + Math.ceil(n * 1000);
+      else return undefined;
+    } else if (
+      /[a-z]{3}.*\d{2}:\d{2}:\d{2}/i.test(text) ||
+      /^\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i.test(text)
+    ) {
+      until = Date.parse(text);
+    } else {
+      return undefined;
+    }
+  } else {
+    return undefined;
+  }
+  if (!Number.isSafeInteger(until) || Math.abs(until) > 8.64e15) return undefined;
+  return Math.min(Math.max(now, until), now + MAX_RATE_LIMIT_RESET_WINDOW_MS);
+}
+
+function resolveUpstreamRetryAt(retryAfter, headers, now = Date.now()) {
+  const retryAfterHeader = (typeof retryAfter === 'string' || typeof retryAfter === 'number')
+    ? retryAfter
+    : getHeader(headers, 'retry-after');
+  if (retryAfterHeader != null) {
+    const parsed = parseRetryAfter(retryAfterHeader, now);
+    if (parsed !== undefined) return parsed;
+  }
+  for (const key of ['x-ratelimit-reset', 'ratelimit-reset']) {
+    const resetVal = getHeader(headers, key);
+    if (resetVal != null) {
+      const parsed = parseRateLimitReset(resetVal, now);
+      if (parsed !== undefined) return parsed;
+    }
+  }
+  return undefined;
+}
+
+export function upstreamError(msg, status, text, retryAfter = null, headers = null) {
+  const hdrs = headers || (retryAfter && typeof retryAfter === 'object' ? retryAfter : null);
+  const { kind, retryable, resetsAt, reason } = classify(status, text, hdrs);
   return Object.assign(new Error(msg), {
-    status, kind: status === 429 && kind === 'challenge' ? 'rate_limit' : kind,
+    status, kind,
     retryable: status !== 429 && retryable, resetsAt, reason,
-    upstreamRetryAt: status === 429 ? parseRetryAfter(retryAfter) : undefined,
+    upstreamRetryAt: status === 429 ? resolveUpstreamRetryAt(retryAfter, hdrs) : undefined,
   });
 }
 
@@ -233,6 +301,108 @@ export function makeAccount(secret, options = {}) {
   return acct;
 }
 
+function isCfChallengeResponse(headers, text) {
+  return String(getHeader(headers, 'cf-mitigated') || '').toLowerCase() === 'challenge' || isChallenge(text);
+}
+
+export async function readTextWithTimeout(res, ms = 15_000, parentSignal = null) {
+  if (parentSignal?.aborted) {
+    try { res?.body?.cancel?.().catch?.(() => {}); } catch {}
+    throw clientGoneError();
+  }
+  const hasStreamReader = typeof res?.body?.getReader === 'function';
+  let timer = null;
+  let timedOut = false;
+  let aborted = false;
+  let onParentAbort = null;
+  let reader = null;
+
+  const cancelReader = () => {
+    if (reader) {
+      try { reader.cancel().catch(() => {}); } catch {}
+    } else {
+      try { res?.body?.cancel?.().catch?.(() => {}); } catch {}
+    }
+  };
+
+  let rejectGate;
+  const gatePromise = new Promise((_, reject) => {
+    rejectGate = reject;
+  });
+  gatePromise.catch(() => {});
+
+  if (Number.isFinite(ms) && ms > 0) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      rejectGate(Object.assign(new Error(`upstream body timeout after ${ms}ms`), {
+        status: 0, kind: 'transient', retryable: true, socketReset: true,
+      }));
+      cancelReader();
+    }, ms);
+  }
+
+  if (parentSignal && typeof parentSignal.addEventListener === 'function') {
+    onParentAbort = () => {
+      aborted = true;
+      rejectGate(clientGoneError());
+      cancelReader();
+    };
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+
+  try {
+    if (!hasStreamReader) {
+      if (res?.body === null) return '';
+      const textPromise = res.text();
+      textPromise.catch(() => {});
+      return await Promise.race([textPromise, gatePromise]);
+    }
+
+    reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let out = '';
+    for (;;) {
+      const readP = reader.read();
+      readP.catch(() => {});
+      const { done, value } = await Promise.race([readP, gatePromise]);
+      if (aborted || (parentSignal?.aborted && !timedOut)) throw clientGoneError();
+      if (timedOut) {
+        throw Object.assign(new Error(`upstream body timeout after ${ms}ms`), {
+          status: 0, kind: 'transient', retryable: true, socketReset: true,
+        });
+      }
+      if (done) break;
+      if (value) {
+        out += typeof value === 'string'
+          ? value
+          : decoder.decode(value, { stream: true });
+      }
+    }
+    out += decoder.decode();
+    return out;
+  } catch (e) {
+    cancelReader();
+    if (aborted || (parentSignal?.aborted && !timedOut)) throw clientGoneError();
+    if (timedOut) {
+      throw Object.assign(new Error(`upstream body timeout after ${ms}ms`), {
+        status: 0, kind: 'transient', retryable: true, socketReset: true,
+      });
+    }
+    if (e?.kind) throw e;
+    throw Object.assign(new Error(`upstream body read error: ${e?.message || e}`), {
+      status: 0, kind: 'transient', retryable: true, socketReset: isSocketResetError(e),
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (onParentAbort && parentSignal && typeof parentSignal.removeEventListener === 'function') {
+      parentSignal.removeEventListener('abort', onParentAbort);
+    }
+    if (reader) {
+      try { reader.releaseLock(); } catch {}
+    }
+  }
+}
+
 /**
  * 懒发现 organization（GET /api/organizations），带 1 小时缓存
  */
@@ -246,7 +416,8 @@ export async function ensureOrg(acct, signal) {
     return cached.org;
   }
   const base = acct.base || DEFAULT_BASE;
-  const r = await fetch(`${base}/api/organizations`, {
+  await paceUpstream(signal);
+  const r = await upstreamFetch(`${base}/api/organizations`, {
     headers: {
       cookie: acct.cookie,
       'user-agent': acct.ua || DEFAULT_UA,
@@ -256,15 +427,17 @@ export async function ensureOrg(acct, signal) {
     },
     proxy: acct?.proxy,
     timeoutMs: 12000,
-    signal: signal || AbortSignal.timeout(12000),
+    signal,
   });
-  const txt = await r.text();
-  if (r.status !== 429 && isChallenge(txt)) {
+  const txt = await readTextWithTimeout(r, 15_000, signal);
+  if (isCfChallengeResponse(r.headers, txt)) {
     noteChallenge(fp);
-    throw Object.assign(new Error('cloudflare_challenge'), { kind: 'challenge', retryable: true, status: 403 });
+    if (r.status !== 429) {
+      throw Object.assign(new Error('cloudflare_challenge'), { kind: 'challenge', retryable: true, status: 403 });
+    }
   }
   if (!r.ok) {
-    throw upstreamError(`discover_org ${r.status}: ${txt.slice(0, 200)}`, r.status, txt, r.headers.get('retry-after'));
+    throw upstreamError(`discover_org ${r.status}: ${txt.slice(0, 200)}`, r.status, txt, getHeader(r.headers, 'retry-after'), r.headers);
   }
   let arr;
   try { arr = JSON.parse(txt); } catch {
@@ -315,12 +488,27 @@ export function paceUpstreamDelay(now = Date.now()) {
   return slot - now;
 }
 
-async function paceUpstream(signal) {
+export async function paceUpstream(signal) {
+  if (signal?.aborted) throw clientGoneError();
   const wait = paceUpstreamDelay();
-  if (wait > 0) {
-    await new Promise(resolve => setTimeout(resolve, wait));
-    signal?.throwIfAborted?.();
-  }
+  if (wait <= 0) return;
+  await new Promise((resolve, reject) => {
+    let timer = null;
+    const onAbort = () => {
+      if (timer !== null) clearTimeout(timer);
+      reject(clientGoneError());
+    };
+    if (signal && typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    timer = setTimeout(() => {
+      if (signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onAbort);
+      }
+      resolve();
+    }, wait);
+    timer.unref?.();
+  });
 }
 
 export function isSocketResetError(e) {
@@ -331,7 +519,6 @@ export function isSocketResetError(e) {
     code === 'ECONNRESET' ||
     code === 'ECONNABORTED' ||
     code === 'EPIPE' ||
-    code === 'ETIMEDOUT' ||
     /other side closed|socket|econnreset|und_err_socket|broken pipe/i.test(msg);
 }
 
@@ -369,15 +556,17 @@ export async function createConversation(acct, name, signal) {
     timeoutMs: 15000,
     signal,
   });
-  const txt = await r.text();
-  if (r.status !== 429 && isChallenge(txt)) {
+  const txt = await readTextWithTimeout(r, 15_000, signal);
+  if (isCfChallengeResponse(r.headers, txt)) {
     noteChallenge(keyFingerprint(acct?.cookie || acct?.sessionKey || ''));
-    throw Object.assign(new Error('cloudflare_challenge'), { kind: 'challenge', retryable: true, status: 403 });
+    if (r.status !== 429) {
+      throw Object.assign(new Error('cloudflare_challenge'), { kind: 'challenge', retryable: true, status: 403 });
+    }
   }
   if (r.ok || r.status === 201) {
     return uuid;
   }
-  throw upstreamError(`create_conversation ${r.status}: ${txt.slice(0, 300)}`, r.status, txt, r.headers.get('retry-after'));
+  throw upstreamError(`create_conversation ${r.status}: ${txt.slice(0, 300)}`, r.status, txt, getHeader(r.headers, 'retry-after'), r.headers);
 }
 
 /**
@@ -388,23 +577,42 @@ export async function callCompletion(acct, convId, body, signal) {
   const base = acct?.base || DEFAULT_BASE;
   const url = `${base}/api/organizations/${acct.org}/chat_conversations/${convId}/completion`;
   await paceUpstream(signal);
+  const rawHeadersTimeout = Number(process.env.UPSTREAM_HEADERS_TIMEOUT_MS);
+  const headersTimeoutMs = Number.isFinite(rawHeadersTimeout) && rawHeadersTimeout > 0 ? rawHeadersTimeout : 180_000;
   const r = await upstreamFetch(url, {
     method: 'POST',
     headers: webHeaders(acct),
     body: JSON.stringify(body),
     proxy: acct?.proxy,
-    timeoutMs: 45000,
+    timeoutMs: headersTimeoutMs,
     signal,
   });
   if (!r.ok) {
-    const txt = await r.text();
-    if (r.status !== 429 && isChallenge(txt)) {
+    const txt = await readTextWithTimeout(r, 15_000, signal);
+    if (isCfChallengeResponse(r.headers, txt)) {
+      noteChallenge(keyFingerprint(acct?.cookie || acct?.sessionKey || ''));
+      if (r.status !== 429) {
+        throw Object.assign(new Error('cloudflare_challenge'), { kind: 'challenge', retryable: true, status: 403 });
+      }
+    }
+    throw upstreamError(`completion ${r.status}: ${txt.slice(0, 400)}`, r.status, txt, getHeader(r.headers, 'retry-after'), r.headers);
+  }
+  if (String(getHeader(r.headers, 'cf-mitigated') || '').toLowerCase() === 'challenge') {
+    try { await r.body?.cancel?.(); } catch {}
+    noteChallenge(keyFingerprint(acct?.cookie || acct?.sessionKey || ''));
+    throw Object.assign(new Error('cloudflare_challenge'), { kind: 'challenge', retryable: true, status: 403 });
+  }
+  const ct = String(getHeader(r.headers, 'content-type') || '').toLowerCase();
+  if (ct.includes('text/html')) {
+    const txt = await readTextWithTimeout(r, 15_000, signal);
+    if (isChallenge(txt)) {
       noteChallenge(keyFingerprint(acct?.cookie || acct?.sessionKey || ''));
       throw Object.assign(new Error('cloudflare_challenge'), { kind: 'challenge', retryable: true, status: 403 });
     }
-    throw upstreamError(`completion ${r.status}: ${txt.slice(0, 400)}`, r.status, txt, r.headers.get('retry-after'));
+    throw Object.assign(new Error(`completion unexpected html response: ${txt.slice(0, 200)}`), {
+      status: 502, kind: 'transient', retryable: true,
+    });
   }
-  noteUpstreamSuccess();
   return r.body;
 }
 
@@ -642,20 +850,21 @@ export function collectImages(input) {
  */
 export async function uploadOne(acct, img, signal) {
   assertNoCfStorm();
-  await ensureOrg(acct, signal);
-  const base = acct.base || DEFAULT_BASE;
-  const headers = webHeaders(acct, { 'accept': '*/*', 'referer': `${base}/new` });
-  const boundary = `----WebKitFormBoundary${randomUUID().replace(/-/g, '')}`;
-  const head = Buffer.from(
-    `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${img.name}"\r\nContent-Type: ${img.mime}\r\n\r\n`
-  );
-  const tail = Buffer.from(`\r\n--${boundary}--\r\n`);
-  const bodyBuffer = Buffer.concat([head, img.bytes, tail]);
-  headers['content-type'] = `multipart/form-data; boundary=${boundary}`;
-
   let r, txt;
   try {
-    r = await fetch(`${base}/api/${acct.org}/upload`, {
+    await ensureOrg(acct, signal);
+    await paceUpstream(signal);
+    const base = acct.base || DEFAULT_BASE;
+    const headers = webHeaders(acct, { 'accept': '*/*', 'referer': `${base}/new` });
+    const boundary = `----WebKitFormBoundary${randomUUID().replace(/-/g, '')}`;
+    const head = Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${img.name}"\r\nContent-Type: ${img.mime}\r\n\r\n`
+    );
+    const tail = Buffer.from(`\r\n--${boundary}--\r\n`);
+    const bodyBuffer = Buffer.concat([head, img.bytes, tail]);
+    headers['content-type'] = `multipart/form-data; boundary=${boundary}`;
+
+    r = await upstreamFetch(`${base}/api/${acct.org}/upload`, {
       method: 'POST',
       headers,
       body: new Uint8Array(bodyBuffer),
@@ -663,21 +872,25 @@ export async function uploadOne(acct, img, signal) {
       timeoutMs: 30000,
       signal,
     });
-    txt = await r.text();
+    txt = await readTextWithTimeout(r, 15_000, signal);
   } catch (err) {
-    if (err?.name === 'AbortError' || signal?.aborted) throw clientGoneError();
+    if (err?.name === 'AbortError' || err?.kind === 'client_gone' || signal?.aborted) throw clientGoneError();
+    if (err?.kind) throw err;
     throw Object.assign(new Error(`upload network error: ${err.message || err}`), {
       status: 0, kind: 'transient', retryable: true,
     });
   }
+  const cfHit = isCfChallengeResponse(r.headers, txt);
   if (!r.ok) {
-    if (r.status !== 429 && isChallenge(txt)) {
+    if (cfHit) {
       noteChallenge(keyFingerprint(acct?.cookie || acct?.sessionKey || ''));
-      throw Object.assign(new Error('cloudflare_challenge'), { kind: 'challenge', retryable: true, status: 403 });
+      if (r.status !== 429) {
+        throw Object.assign(new Error('cloudflare_challenge'), { kind: 'challenge', retryable: true, status: 403 });
+      }
     }
-    throw upstreamError(`upload ${r.status}: ${txt.slice(0, 300)}`, r.status, txt, r.headers.get('retry-after'));
+    throw upstreamError(`upload ${r.status}: ${txt.slice(0, 300)}`, r.status, txt, getHeader(r.headers, 'retry-after'), r.headers);
   }
-  if (isChallenge(txt)) {
+  if (cfHit) {
     noteChallenge(keyFingerprint(acct?.cookie || acct?.sessionKey || ''));
     throw Object.assign(new Error('cloudflare_challenge'), { kind: 'challenge', retryable: true, status: 403 });
   }
@@ -725,7 +938,8 @@ function cacheSet(key, uuid) {
  * 批量并发上传图片：可重试错误上抛（交给 magpie failover），格式错误静默降级
  */
 export async function uploadImages(acct, images, signal) {
-  const tasks = images.map(async ref => {
+  const tasks = images.map(async (ref, idx) => {
+    const imgIndex = idx + 1;
     if (signal?.aborted) throw clientGoneError();
     try {
       const img = await resolveImage(ref, signal);
@@ -736,16 +950,29 @@ export async function uploadImages(acct, images, signal) {
         uuid = await uploadOne(acct, img, signal);
         cacheSet(key, uuid);
       }
-      return { ok: true, uuid };
+      return { ok: true, index: imgIndex, uuid };
     } catch (e) {
-      if (e?.name === 'AbortError' || signal?.aborted) throw clientGoneError();
-      if (e?.retryable) throw e;
-      console.warn(`[image] 本张跳过: ${String(e.message || e).slice(0, 160)}`);
-      return { ok: false, err: String(e.message || e).slice(0, 160) };
+      if (e?.name === 'AbortError' || e?.kind === 'client_gone' || signal?.aborted) throw clientGoneError();
+      if (
+        e?.retryable ||
+        e?.status === 429 ||
+        e?.kind === 'rate_limit' ||
+        e?.kind === 'concurrency' ||
+        e?.kind === 'challenge' ||
+        e?.kind === 'cf_storm' ||
+        e?.kind === 'session_invalid' ||
+        e?.kind === 'auth'
+      ) {
+        throw e;
+      }
+      const reason = String(e.message || e).slice(0, 160);
+      console.warn(`[image] 第 ${imgIndex} 张跳过: ${reason}`);
+      return { ok: false, index: imgIndex, err: `第 ${imgIndex} 张图片 (#${imgIndex}): ${reason}` };
     }
   });
   const results = await Promise.all(tasks);
   const uuids = results.filter(r => r.ok).map(r => r.uuid);
   const failed = results.filter(r => !r.ok).map(r => r.err);
-  return { uuids, failed };
+  const failedIndices = results.filter(r => !r.ok).map(r => r.index);
+  return { uuids, failed, failedIndices };
 }

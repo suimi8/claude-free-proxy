@@ -186,7 +186,7 @@ export function freePort() {
 export async function waitCdp(port, timeoutSec, flow = null) {
   const deadline = Date.now() + timeoutSec * 1000;
   for (;;) {
-    if (flow?.proc && (flow.proc.exitCode !== null || flow.proc.killed)) {
+    if (flow?.state === 'cancelled' || (flow?.proc && (flow.proc.exitCode !== null || flow.proc.killed))) {
       return null;
     }
     try {
@@ -411,20 +411,28 @@ export function createCfVerifyManager(opts) {
   }
 
   function cleanup(f) {
-    if (f.port) ALLOCATED_PORTS.delete(f.port);
+    if (f.port) {
+      ALLOCATED_PORTS.delete(f.port);
+      f.port = 0;
+    }
     try { f.pageCdp?.close(); } catch { /* noop */ }
+    f.pageCdp = null;
     try { f.cdp?.close(); } catch { /* noop */ }
+    f.cdp = null;
     if (f.proc && !f.proc.killed && f.proc.exitCode === null) {
-      if (process.platform === 'win32') {
-        try { spawn('taskkill', ['/PID', String(f.proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch { /* noop */ }
+      const pid = f.proc.pid;
+      if (process.platform === 'win32' && pid) {
+        try { spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch { /* noop */ }
       } else {
         try { f.proc.kill('SIGTERM'); } catch { /* noop */ }
       }
     }
     if (f.profile) {
+      const prof = f.profile;
+      f.profile = null;
       setTimeout(() => {
-        try { fs.rmSync(f.profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 300 }); } catch { /* noop */ }
-        PROFILES_IN_USE.delete(f.profile);
+        try { fs.rmSync(prof, { recursive: true, force: true, maxRetries: 3, retryDelay: 300 }); } catch { /* noop */ }
+        PROFILES_IN_USE.delete(prof);
       }, 800);
     }
     if (active === f) active = null;
@@ -433,6 +441,7 @@ export function createCfVerifyManager(opts) {
   /** 连接页面 target 并确保导航到目标 URL */
   async function connectPage(f, url) {
     for (let i = 0; i < 12; i++) {
+      if (f.state === 'cancelled') return null;
       try {
         const list = await (await fetch(`http://127.0.0.1:${f.port}/json/list`, {
           signal: AbortSignal.timeout(2000),
@@ -511,11 +520,14 @@ export function createCfVerifyManager(opts) {
         }
       }
 
+      if (f.state === 'cancelled') return;
       f.proc = spawn(exe, args, { stdio: 'ignore', windowsHide: false, env });
       f.proc.on('error', e => {
         console.warn(`[cfverify] ${f.id} 浏览器启动失败: ${e.message}`);
-        f.state = 'error';
-        f.message = `浏览器启动失败：${e.message}`;
+        if (f.state !== 'cancelled') {
+          f.state = 'error';
+          f.message = `浏览器启动失败：${e.message}`;
+        }
         if (active === f) active = null;
       });
       f.proc.on('exit', code => {
@@ -528,15 +540,18 @@ export function createCfVerifyManager(opts) {
       });
 
       const ver = await waitCdp(f.port, 60, f);
+      if (f.state === 'cancelled') return;
       if (!ver?.webSocketDebuggerUrl) {
         f.state = 'error';
         f.message = '浏览器已启动，但调试端口 60 秒内没就绪（可能被安全软件拦截），请重试';
         return;
       }
       f.cdp = await CDP.connect(ver.webSocketDebuggerUrl);
+      if (f.state === 'cancelled') return;
       try { const v = await f.cdp.call('Browser.getVersion'); f.ua = v?.userAgent || ''; } catch {}
 
       f.pageCdp = await connectPage(f, target);
+      if (f.state === 'cancelled') return;
       if (!f.pageCdp) {
         f.state = 'error';
         f.message = '无法连接页面调试通道，无痕模式下无法种入登录态，请重试';
@@ -556,6 +571,7 @@ export function createCfVerifyManager(opts) {
         httpOnly: true,
         sameSite: 'Lax',
       }).catch(() => null);
+      if (f.state === 'cancelled') return;
       if (!(seeded === true || seeded?.success === true)) {
         f.state = 'error';
         f.message = '种入 sessionKey 失败（页面级 CDP 拒绝），请重试';
@@ -564,6 +580,7 @@ export function createCfVerifyManager(opts) {
         return;
       }
       await f.pageCdp.call('Page.reload', { ignoreCache: true }).catch(() => {});
+      if (f.state === 'cancelled') return;
 
       focusBrowserWindow(f.proc.pid);
       f.state = 'waiting';
@@ -578,6 +595,7 @@ export function createCfVerifyManager(opts) {
           cookies = claudeCookies(await readCookies(f));
           consecutiveFails = 0;
         } catch (e) {
+          if (f.state === 'cancelled') break;
           console.warn(`[cfverify] ${f.id} 读取 cookie 失败: ${e.message}`);
           f.message = `读取浏览器 cookie 失败（${e.message}），重试中…`;
           if (++consecutiveFails >= 4) {
@@ -589,12 +607,14 @@ export function createCfVerifyManager(opts) {
           cookies = [];
         }
 
+        if (f.state === 'cancelled') break;
         if (cookies.some(c => c.name === 'cf_clearance' && c.value)) {
           f.state = 'capturing';
           f.message = '✅ 检测到新 cf_clearance，正在校验登录态并写回账号池…';
           const cookie = cookies.map(c => `${c.name}=${c.value}`).join('; ');
           const ua = f.ua || DEFAULT_UA;
           const info = await validateLogin({ cookie, ua, base: targetOrigin });
+          if (f.state === 'cancelled') break;
           const account = await onCapture({
             accountId: f.accountId,
             cookie,
@@ -603,6 +623,7 @@ export function createCfVerifyManager(opts) {
             name: info.name,
             plan: info.plan,
           });
+          if (f.state === 'cancelled') break;
           f.account = account || { id: f.accountId };
           f.state = 'done';
           f.message = '✅ cf_clearance 已更新并写回账号池，该账号已解除 Cloudflare 拦截';
@@ -628,14 +649,17 @@ export function createCfVerifyManager(opts) {
   }
 
   /* —— 批量过CF：顺序弹窗逐个捕获，一次只弹一个浏览器窗口 —— */
-  const BATCH_LIVE = new Set(['starting', 'running']);
+  const BATCH_LIVE = new Set(['starting', 'running', 'cancelling']);
   let batch = null;
 
   function batchStateOf(b) {
+    const msg = b.state === 'cancelling'
+      ? (b.current ? `正在取消（${b.index + 1}/${b.total} 当前账号完成后停止）· ${b.current.message}` : b.message)
+      : (b.current ? `${b.index + 1}/${b.total} · ${b.current.message}` : b.message);
     return {
       id: b.id,
       state: b.state,
-      message: b.current ? `${b.index + 1}/${b.total} · ${b.current.message}` : b.message,
+      message: msg,
       startedAt: b.startedAt,
       batch: {
         index: b.index,
@@ -688,7 +712,7 @@ export function createCfVerifyManager(opts) {
       }
     }
     const okN = b.results.filter(x => x.ok).length;
-    const cancelled = b.state === 'cancelled';
+    const cancelled = b.state === 'cancelled' || b.state === 'cancelling';
     b.message = `批量过CF结束：成功 ${okN}/${b.total}` + (cancelled ? '（中途取消，剩余账号未处理）' : '');
     b.state = cancelled ? 'cancelled' : 'done';
     console.log(`[cfverify] ${b.message} (${b.results.map(x => `${x.id}:${x.ok ? 'ok' : x.state}`).join(' ')})`);
@@ -743,11 +767,20 @@ export function createCfVerifyManager(opts) {
       return { ok: true, flowId: b.id };
     },
 
-    /** 取消批量：当前账号跑完后不再弹下一个 */
+    /** 取消批量或单个进行中的过CF流程 */
     cancel(fid) {
       if (batch && batch.id === fid && BATCH_LIVE.has(batch.state)) {
-        batch.state = 'cancelled';
-        batch.message = '正在取消（当前账号完成后停止）…';
+        if (batch.state !== 'cancelling') {
+          batch.state = 'cancelling';
+          batch.message = '正在取消（当前账号完成后停止）…';
+        }
+        return true;
+      }
+      const f = flows.get(fid);
+      if (f && LIVE.has(f.state)) {
+        f.state = 'cancelled';
+        f.message = '过CF流程已手动取消';
+        cleanup(f);
         return true;
       }
       return false;

@@ -14,8 +14,9 @@ import { createSkillLibrary } from './skills.mjs';
 const TOOL_SEARCH_NAME = 'tool_search';
 const LOAD_SKILL_NAME = 'load_skill';
 
-export function createHostedToolkit({ settings = {}, logger = console } = {}) {
-  const cfg = (settings && typeof settings === 'object' ? settings.tools : null) || {};
+export function createHostedToolkit(options = {}) {
+  const { settings = {}, logger = console } = options && typeof options === 'object' ? options : {};
+  const cfg = (settings && typeof settings === 'object' && settings.tools && typeof settings.tools === 'object' ? settings.tools : {});
   const enabled = cfg.hostedTools === true;
   const servers = Array.isArray(cfg.mcpServers)
     ? cfg.mcpServers.filter((s) => s && typeof s.label === 'string' && (typeof s.url === 'string' || typeof s.command === 'string'))
@@ -40,16 +41,21 @@ export function createHostedToolkit({ settings = {}, logger = console } = {}) {
     if (mcp) {
       try {
         const list = await mcp.declarations();
-        for (const t of list) { tools.push(t); hostedNames.add(t.name); }
+        if (Array.isArray(list)) {
+          const keep = new Set();
+          for (const t of list) {
+            if (!t || typeof t.name !== 'string' || !t.name) continue;
+            tools.push(t);
+            hostedNames.add(t.name);
+            keep.add(t.name);
+          }
+          // 仅在 MCP 枚举成功时清理已消失的 MCP 工具名（保留 load_skill / tool_search 的登记）
+          for (const n of [...hostedNames]) {
+            if (n.startsWith('mcp__') && !keep.has(n)) hostedNames.delete(n);
+          }
+        }
       } catch (e) {
-        logger.warn?.(`[hosted] MCP 工具枚举失败: ${String(e?.message || e).slice(0, 160)}`);
-      }
-    }
-    if (tools.length || (mcp && mcp.declarations)) {
-      // 清理已消失的 MCP 工具名（保留 load_skill / tool_search 的登记）
-      const keep = new Set(tools.map((t) => t.name));
-      for (const n of [...hostedNames]) {
-        if (n.startsWith('mcp__') && !keep.has(n)) hostedNames.delete(n);
+        logger?.warn?.(`[hosted] MCP 工具枚举失败: ${String(e?.message || e).slice(0, 160)}`);
       }
     }
     if (toolSearchEnabled) {
@@ -68,18 +74,23 @@ export function createHostedToolkit({ settings = {}, logger = console } = {}) {
       });
     }
     if (skillsEnabled && skills) {
-      const names = await skills.names();
-      if (names.length) {
-        tools.push({
-          type: 'function',
-          name: LOAD_SKILL_NAME,
-          description: `读取技能说明（SKILL.md 全文）。可用技能: ${names.slice(0, 30).join(', ')}`,
-          parameters: {
-            type: 'object',
-            properties: { name: { type: 'string', description: '技能名' } },
-            required: ['name'],
-          },
-        });
+      try {
+        const names = await skills.names();
+        if (Array.isArray(names) && names.length) {
+          hostedNames.add(LOAD_SKILL_NAME);
+          tools.push({
+            type: 'function',
+            name: LOAD_SKILL_NAME,
+            description: `读取技能说明（SKILL.md 全文）。可用技能: ${names.slice(0, 30).join(', ')}`,
+            parameters: {
+              type: 'object',
+              properties: { name: { type: 'string', description: '技能名' } },
+              required: ['name'],
+            },
+          });
+        }
+      } catch (e) {
+        logger?.warn?.(`[hosted] 技能列表枚举失败: ${String(e?.message || e).slice(0, 160)}`);
       }
     }
     return tools;
@@ -87,9 +98,14 @@ export function createHostedToolkit({ settings = {}, logger = console } = {}) {
 
   async function promptSection() {
     if (!enabled || !skillsEnabled || !skills || !skillsIndexEnabled) return '';
-    const text = await skills.index();
-    if (!text) return '';
-    return '[SKILLS]\n以下技能可通过 load_skill 读取全文后再执行：\n' + text;
+    try {
+      const text = await skills.index();
+      if (typeof text !== 'string' || !text.trim()) return '';
+      return '[SKILLS]\n以下技能可通过 load_skill 读取全文后再执行：\n' + text;
+    } catch (e) {
+      logger?.warn?.(`[hosted] 技能索引生成失败: ${String(e?.message || e).slice(0, 160)}`);
+      return '';
+    }
   }
 
   function isHosted(name) {
@@ -98,12 +114,14 @@ export function createHostedToolkit({ settings = {}, logger = console } = {}) {
 
   async function execute(name, args = {}, info = {}) {
     if (!enabled) return null;
+    const safeArgs = args && typeof args === 'object' ? args : {};
+    const safeInfo = info && typeof info === 'object' ? info : {};
     if (name === TOOL_SEARCH_NAME) {
       const NL = String.fromCharCode(10);
-      const declared = Array.isArray(info.declared) ? info.declared : [];
-      const raw = String(args.query || '').trim();
+      const declared = Array.isArray(safeInfo.declared) ? safeInfo.declared : [];
+      const raw = String(safeArgs.query ?? '').trim();
       const q = raw.toLowerCase();
-      const limit = Number.isFinite(+args.limit) ? Math.max(1, Math.min(20, +args.limit)) : 8;
+      const limit = Number.isFinite(+safeArgs.limit) ? Math.max(1, Math.min(20, +safeArgs.limit)) : 8;
       // 分词打分：多词/中文/描述原文都能命中（整串子串匹配对自然查询几乎必然失败）
       const tokens = q.split(/[\s,，、;；|/\_\-]+/).map((t) => t.trim()).filter((t) => t.length >= 2);
       const hay = (t) => (String(t?.name || '') + ' ' + String(t?.description || '')).toLowerCase();
@@ -131,11 +149,11 @@ export function createHostedToolkit({ settings = {}, logger = console } = {}) {
 
     if (name === LOAD_SKILL_NAME) {
       if (!skills) return '未配置技能目录。';
-      const text = await skills.read(String(args.name || ''));
-      return text || `未找到技能 "${args.name || ''}"。`;
+      const text = await skills.read(String(safeArgs.name ?? ''));
+      return text || `未找到技能 "${safeArgs.name || ''}"。`;
     }
     const target = mcp?.resolve ? mcp.resolve(name) : null;
-    if (target) return mcp.callTool(target.server, target.tool, args || {});
+    if (target) return mcp.callTool(target.server, target.tool, safeArgs);
     return null;
   }
 

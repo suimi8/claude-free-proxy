@@ -16,6 +16,8 @@ import {
   pickEffort,
   countTokens,
   estimateInputTokens,
+  cleanTerminalNoise,
+  escapePromptMarkers,
 } from './prompt-renderer.mjs';
 import { normalizeTool } from './responses-api.mjs';
 import { collectImages, uploadImages, hasImgBlocks } from './image-uploader.mjs';
@@ -52,7 +54,8 @@ export function messageToChat({ role, content }) {
     const calls = content.filter(b => b.type === 'tool_use').map(b => ({
       id: b.id, type: 'function', function: { name: b.name, arguments: JSON.stringify(b.input || {}) },
     }));
-    return [{ role, content: payload(content), tool_calls: calls.length ? calls : undefined }];
+    const bodyBlocks = calls.length ? content.filter(b => b.type !== 'tool_use') : content;
+    return [{ role, content: payload(bodyBlocks), tool_calls: calls.length ? calls : undefined }];
   }
   if (role !== 'user' || !content.some(b => b.type === 'tool_result')) {
     return [{ role, content: payload(content) }];
@@ -461,7 +464,7 @@ export function attachStreamRecovery(run, body, model, signal, req, ctx, deps = 
             // 已向客户端提交过输出、无可用备选账号、探针失败或重试预算耗尽时，才触发全局退避上报。
             if (!committed && failoverOn429() && retries < 3 && !signal?.aborted
                 && (!isGeneric429 || (!failed.isProbe && hasBackup)) && beginRetry(retryBudget)) {
-              failed.release(false, limited, 'rate_limit', { accountOnly: isGeneric429 });
+              failed.release(false, limited, 'rate_limit', { accountOnly: true });
               if (ctx) { ctx.status = 429; ctx.error = limited.message; }
               if (convKey) CONV_ROUTING.delete(convKey);
               retries++;
@@ -590,6 +593,9 @@ export async function runCompletion(body, model, signal, req, ctx, excludedAccou
 
   const originalBody = body;
   body = prepareContext(body, pool);
+  const bodyModified = Array.isArray(originalBody?.messages) && Array.isArray(body?.messages)
+    && (body.messages.length !== originalBody.messages.length
+      || body.messages.some((m, i) => m?.role !== originalBody.messages[i]?.role || m?.content !== originalBody.messages[i]?.content));
   const upBody = buildUpstreamBody(body, model, { pool, tz });
   const inputTokens = estimateInputTokens(upBody);
   const images = collectImages(body);
@@ -624,6 +630,7 @@ export async function runCompletion(body, model, signal, req, ctx, excludedAccou
       if (signal?.aborted) throw clientGoneError();
       probe = backoff.admit(probe);
     };
+    let turn = null;
     try {
       admit();
       retryBudget.attempts++;
@@ -640,7 +647,7 @@ export async function runCompletion(body, model, signal, req, ctx, excludedAccou
 
       const pfx = prefixOf(body, JSON.stringify([req?.keyScope, acct.id]), model);
       const hist = (body.messages || []).filter(m => m.role !== 'system' && m.role !== 'developer');
-      const turn = !images.length && ctx && ctx.attempts === 1 && usage?.beginTurn
+      turn = !images.length && ctx && ctx.attempts === 1 && usage?.beginTurn
         ? usage.beginTurn(originalBody, req?.keyScope, acct.id, model, session) : null;
       if (ctx) {
         ctx._turn = turn;
@@ -649,7 +656,7 @@ export async function runCompletion(body, model, signal, req, ctx, excludedAccou
           prefix_hash: pfx.hash, prefix_tokens: pfx.tokens, prefix_candidates: pfx.candidates,
         });
       }
-      const reuse = turn?.parent;
+      let reuse = turn?.parent;
 
       let conv, reqBody = upBody;
       if (images.length) {
@@ -666,10 +673,11 @@ export async function runCompletion(body, model, signal, req, ctx, excludedAccou
       }
       if (reuse) {
         conv = reuse.conv_id;
-        const last = hist[hist.length - 1];
+        const last = (originalBody.messages || []).at(-1) || hist[hist.length - 1];
+        const rawReusePrompt = textOf(last?.content) || 'hi';
         reqBody = {
           ...upBody,
-          prompt: textOf(last?.content) || 'hi',
+          prompt: escapePromptMarkers(cleanTerminalNoise(rawReusePrompt)) || 'hi',
           parent_message_uuid: reuse.parent_uuid,
         };
         if (ctx) ctx.reused_upstream = true;
@@ -683,12 +691,39 @@ export async function runCompletion(body, model, signal, req, ctx, excludedAccou
       }
 
       admit();
-      const stream = await callCompletion(acct, conv, reqBody, signal);
+      let stream;
+      try {
+        stream = await callCompletion(acct, conv, reqBody, signal);
+      } catch (callErr) {
+        if (reuse && (callErr?.status === 404 || callErr?.status === 400)) {
+          console.warn(`[reuse] stale conversation ${conv} (${callErr.status}), falling back to fresh conversation`);
+          turn?.discard?.();
+          reuse = null;
+          if (ctx) ctx.reused_upstream = false;
+          reqBody = upBody;
+          admit();
+          conv = await createConversation(acct, 'proxy', signal);
+          if (ctx) ctx.conv_id = conv;
+          admit();
+          stream = await callCompletion(acct, conv, reqBody, signal);
+        } else {
+          throw callErr;
+        }
+      }
       let released = false;
+      const activeTurn = turn;
+      const isStaleOrFatalTurnErr = (why) => {
+        if (!why) return false;
+        const st = Number(why?.status);
+        if (st === 400 || st === 404) return true;
+        if (why?.code === 'UPSTREAM_MESSAGE_CONFLICT' || why?.code === 'UPSTREAM_FATAL_ERROR') return true;
+        return /^upstream reported an error: \[(invalid_request_error|permission_error|authentication_error|billing_error|not_found_error)\]/.test(String(why?.message || why));
+      };
       const release = (ok = true, why = '', kind = 'transient', opts = {}) => {
         if (released) return;
         released = true;
         if (!ok && why?.status === 429 && why.code !== 'UPSTREAM_RATE_BACKOFF') {
+          activeTurn?.restore?.();
           if (opts.accountOnly) {
             const now = Date.now();
             const resetsAt = why.resetsAt > now && why.resetsAt <= 8.64e15 ? why.resetsAt : undefined;
@@ -711,7 +746,14 @@ export async function runCompletion(body, model, signal, req, ctx, excludedAccou
         }
       };
       const releaseAccount = (ok, why, kind) => {
-        if (ok && !signal?.aborted) turn?.save(conv);
+        if (ok && !signal?.aborted) {
+          if (reuse || !bodyModified) activeTurn?.save?.(conv);
+          else activeTurn?.discard?.();
+        } else if (isStaleOrFatalTurnErr(why)) {
+          activeTurn?.discard?.();
+        } else {
+          activeTurn?.restore?.();
+        }
         if (signal?.aborted) { pool.release(acct, false); }
         else if (ok) pool.release(acct, true);
         else if (kind === 'neutral') pool.release(acct, false);
@@ -751,6 +793,13 @@ export async function runCompletion(body, model, signal, req, ctx, excludedAccou
       };
       return withRecovery ? attachStreamRecovery.call(engine, run, body, model, signal, req, ctx, streamDeps) : run;
     } catch (e) {
+      if (turn) {
+        if (e?.status === 404 || e?.status === 400 || e?.code === 'UPSTREAM_MESSAGE_CONFLICT') {
+          turn.discard?.();
+        } else {
+          turn.restore?.();
+        }
+      }
       if (e?.status === 429 && e.code !== 'UPSTREAM_RATE_BACKOFF') {
         lastErr = e;
         const now = Date.now();
@@ -760,9 +809,11 @@ export async function runCompletion(body, model, signal, req, ctx, excludedAccou
         // 通用 429 在仍有健康备选账号且非恢复探针时，仅冷却当前账号并换号重试，绝不锁死全池；
         // 仅当无备选账号、恢复探针撞限流、或重试预算耗尽时才触发全局 UpstreamBackoff。
         if (failoverOn429() && (!isGeneric429 || (!probe && hasBackup)) && !signal?.aborted && beginRetry(retryBudget)) {
-          if (isGeneric429) {
+          if (isGeneric429 || (!probe && hasBackup)) {
             e.resetsAt = resetsAt;
-            const cooldown = pool.fail(acct, e.kind, e.message, { retryAfterUntil: e.upstreamRetryAt });
+            const cooldown = pool.fail(acct, e.kind, e.message, {
+              resetsAt, reason: e.reason, retryAfterUntil: e.upstreamRetryAt,
+            });
             e.retryAt = now + cooldown;
           } else {
             recordUpstreamRateLimit(pool, backoff, acct, e);
@@ -774,7 +825,7 @@ export async function runCompletion(body, model, signal, req, ctx, excludedAccou
             CONV_ROUTING.delete(convKey);
             if (preferredId === acct.id) preferredId = null;
           }
-          await retryDelay(300, retryBudget);
+          await retryDelay(300 + Math.floor(Math.random() * 200), retryBudget);
           continue;
         }
         recordUpstreamRateLimit(pool, backoff, acct, e);

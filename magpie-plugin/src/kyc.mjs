@@ -153,7 +153,7 @@ function createLinkedSignal(signal, timeoutMs) {
     }
     signal.addEventListener('abort', onExternalAbort, { once: true });
   }
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const timer = setTimeout(() => ctrl.abort(new Error(`timeout after ${timeoutMs}ms`)), timeoutMs);
   timer.unref?.();
   return {
     signal: ctrl.signal,
@@ -162,6 +162,59 @@ function createLinkedSignal(signal, timeoutMs) {
       if (signal) signal.removeEventListener('abort', onExternalAbort);
     },
   };
+}
+
+function abortErrorOf(signal) {
+  const reason = signal?.reason;
+  const msg = reason instanceof Error && reason.message
+    ? reason.message
+    : (typeof reason === 'string' && reason ? reason : 'aborted');
+  return Object.assign(new Error(msg), { name: 'AbortError' });
+}
+
+async function readTextAbortable(res, signal) {
+  if (signal?.aborted) {
+    try { res?.body?.cancel?.().catch?.(() => {}); } catch {}
+    throw abortErrorOf(signal);
+  }
+  if (typeof res?.body?.getReader !== 'function') {
+    return res?.body === null ? '' : await res.text();
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let onAbort = null;
+  let abortPromise = null;
+  if (signal && typeof signal.addEventListener === 'function') {
+    abortPromise = new Promise((_, reject) => {
+      onAbort = () => {
+        reject(abortErrorOf(signal));
+        try { reader.cancel().catch(() => {}); } catch {}
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    abortPromise.catch(() => {});
+  }
+  try {
+    let out = '';
+    for (;;) {
+      const readP = reader.read();
+      readP.catch(() => {});
+      const { done, value } = abortPromise ? await Promise.race([readP, abortPromise]) : await readP;
+      if (signal?.aborted) throw abortErrorOf(signal);
+      if (done) break;
+      if (value) out += typeof value === 'string' ? value : decoder.decode(value, { stream: true });
+    }
+    out += decoder.decode();
+    return out;
+  } catch (e) {
+    try { reader.cancel().catch(() => {}); } catch {}
+    throw e;
+  } finally {
+    if (onAbort && signal && typeof signal.removeEventListener === 'function') {
+      signal.removeEventListener('abort', onAbort);
+    }
+    try { reader.releaseLock(); } catch {}
+  }
 }
 
 async function fetchJson(url, headers, timeoutMs, { proxy, signal } = {}) {
@@ -174,7 +227,7 @@ async function fetchJson(url, headers, timeoutMs, { proxy, signal } = {}) {
       timeoutMs,
       signal: linked.signal,
     });
-    const text = await res.text();
+    const text = await readTextAbortable(res, linked.signal);
     let data = null, isJson = false;
     try { data = JSON.parse(text); isJson = true; } catch { /* noop */ }
     return { ok: res.ok, status: res.status, isJson, data, textPreview: text.slice(0, 240) };

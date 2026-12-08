@@ -12,6 +12,7 @@
  *   7. countTokens(s), estimateInputTokens(...)：中英双口径 Token 估算（复用 stream-metrics）
  */
 import { countTokens, estimateInputTokens } from './stream-metrics.mjs';
+import { computeTurnDistances } from './context-optimizer.mjs';
 
 export { countTokens, estimateInputTokens };
 
@@ -80,6 +81,34 @@ export function textOf(content) {
       if (typeof c === 'string') return c;
       if (!c || typeof c !== 'object') return '';
       if (typeof c.type === 'string' && c.type.includes('image')) return '[image]';
+      if (c.type === 'document') {
+        if (c.source?.type === 'text' && typeof c.source.data === 'string' && c.source.data) {
+          return c.title ? `[document: ${c.title}]\n${c.source.data}` : `[document]\n${c.source.data}`;
+        }
+        const label = c.title || c.filename || c.source?.media_type || '';
+        return label ? `[document: ${label}]` : '[document]';
+      }
+      if (c.type === 'input_file') {
+        const label = c.filename || c.file_id || '';
+        return label ? `[file: ${label}]` : '[file]';
+      }
+      if (c.type === 'thinking') {
+        const raw = typeof c.thinking === 'string' ? c.thinking.trim() : (typeof c.text === 'string' ? c.text.trim() : '');
+        if (!raw) return '[thinking]';
+        const summary = raw.replace(/\s+/g, ' ');
+        return summary.length > 200 ? `[thinking: ${summary.slice(0, 199)}…]` : `[thinking: ${summary}]`;
+      }
+      if (c.type === 'redacted_thinking') return '[redacted_thinking]';
+      if (c.type === 'tool_use') {
+        let argsStr = '';
+        if (c.input && typeof c.input === 'object') {
+          try {
+            const s = JSON.stringify(c.input);
+            if (s && s !== '{}') argsStr = s.length > 300 ? ` ${s.slice(0, 299)}…` : ` ${s}`;
+          } catch {}
+        }
+        return `[tool_use: ${c.name || 'unknown'}${c.id ? ` id=${c.id}` : ''}${argsStr}]`;
+      }
       if (typeof c.text === 'string') return c.text;
       if (typeof c.content === 'string') return c.content;
       if (Array.isArray(c.content)) return textOf(c.content);
@@ -161,7 +190,7 @@ function buildToolCallingInstruction(body) {
     if (editTool) hints.push(`use "${editTool}" instead of "str_replace"`);
   }
   if (!declaredLower.has('view')) {
-    const readTool = findDeclared(['Read', 'read_file', 'file_read', 'read', 'exec_command', 'shell_command']);
+    const readTool = findDeclared(['Read', 'read_file', 'file_read', 'read', 'exec_command', 'shell_command', 'pwsh']);
     if (readTool) hints.push(`use "${readTool}" instead of "view"`);
   }
   if (!declaredLower.has('create_file')) {
@@ -169,7 +198,7 @@ function buildToolCallingInstruction(body) {
     if (writeTool) hints.push(`use "${writeTool}" instead of "create_file"`);
   }
   if (!declaredLower.has('bash_tool')) {
-    const shellTool = findDeclared(['Bash', 'bash', 'PowerShell', 'shell', 'run_command', 'exec_command', 'shell_command']);
+    const shellTool = findDeclared(['Bash', 'bash', 'PowerShell', 'pwsh', 'shell', 'run_command', 'exec_command', 'shell_command']);
     if (shellTool) hints.push(`use "${shellTool}" instead of "bash_tool"`);
   }
 
@@ -219,19 +248,11 @@ export function renderPrompt(body, opts = {}) {
   const pruneEnabled = opts.pruneEnabled ?? ((typeof pool?.data?.pruneContext === 'boolean') ? pool.data.pruneContext : PRUNE_ENABLED);
   const pruneMaxChars = opts.pruneMaxChars ?? ((typeof pool?.data?.pruneMaxToolChars === 'number') ? pool.data.pruneMaxToolChars : PRUNE_MAX_TOOL_CHARS);
   const pruneKeepRecent = opts.pruneKeepRecent ?? ((typeof pool?.data?.pruneKeepRecentTools === 'number') ? pool.data.pruneKeepRecentTools : PRUNE_KEEP_RECENT_TOOLS);
+  const keepRecentTurns = Number.isFinite(+pruneKeepRecent) ? Math.max(0, Math.floor(+pruneKeepRecent)) : PRUNE_KEEP_RECENT_TOOLS;
 
-  // 找出所有 tool/function 角色的消息索引
-  const toolIndices = [];
-  for (let idx = 0; idx < msgs.length; idx++) {
-    const role = msgs[idx]?.role;
-    if (role === 'tool' || role === 'function') {
-      toolIndices.push(idx);
-    }
-  }
-
-  const recentToolThresholdIdx = toolIndices.length > pruneKeepRecent
-    ? toolIndices[toolIndices.length - pruneKeepRecent]
-    : -1;
+  // 按轮次距离（与 prepareContext / pruneToolOutputs 口径一致）判定是否折叠历史工具输出，
+  // 避免单轮并行 >4 个工具调用（或其后紧跟提示）时误截断最新轮结果
+  const turnDistances = pruneEnabled ? computeTurnDistances(msgs) : null;
 
   let prunedCount = 0;
   let savedChars = 0;
@@ -247,13 +268,24 @@ export function renderPrompt(body, opts = {}) {
       parts.push(`[USER]\n${uText}`);
     } else if (m.role === 'assistant') {
       let t = escapePromptMarkers(textOf(m.content));
+      const formatToolArgs = (args) => {
+        let raw = '{}';
+        if (typeof args === 'string') raw = args || '{}';
+        else if (args != null) {
+          try { raw = JSON.stringify(args) || '{}'; } catch { raw = '{}'; }
+        }
+        return escapePromptMarkers(cleanTerminalNoise(raw));
+      };
       for (const tc of m.tool_calls || []) {
-        t += `\n[TOOL_CALL ${tc.function?.name || 'unknown'}${tc.id ? ' id=' + tc.id : ''}] ${tc.function?.arguments || '{}'}`;
+        t += `\n[TOOL_CALL ${tc.function?.name || 'unknown'}${tc.id ? ' id=' + tc.id : ''}] ${formatToolArgs(tc.function?.arguments)}`;
+      }
+      if (m.function_call && typeof m.function_call === 'object') {
+        t += `\n[TOOL_CALL ${m.function_call.name || 'unknown'}] ${formatToolArgs(m.function_call.arguments)}`;
       }
       parts.push(`[ASSISTANT]\n${t || '(no content)'}`);
     } else if (m.role === 'tool' || m.role === 'function') {
       let rawText = cleanTerminalNoise(textOf(m.content));
-      if (pruneEnabled && i < recentToolThresholdIdx && rawText.length > pruneMaxChars) {
+      if (pruneEnabled && turnDistances[i] >= keepRecentTurns && rawText.length > pruneMaxChars) {
         const pruned = pruneToolText(rawText, pruneMaxChars);
         savedChars += (rawText.length - pruned.length);
         prunedCount++;

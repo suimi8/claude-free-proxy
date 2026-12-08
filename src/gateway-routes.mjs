@@ -144,16 +144,18 @@ function makeJsonSender(context) {
  * 读取并解析请求体 JSON
  */
 export async function readBody(req, limit = 64 * 1024 * 1024) {
+  if (!req || typeof req[Symbol.asyncIterator] !== 'function') return {};
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
-    total += chunk.length;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+    total += buf.length;
     if (total > limit) throw Object.assign(new Error('payload too large'), { status: 413 });
-    chunks.push(chunk);
+    chunks.push(buf);
   }
-  const bytes = Buffer.concat(chunks);
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
   try {
-    return bytes.length ? JSON.parse(bytes.toString('utf8')) : {};
+    return raw ? JSON.parse(raw) : {};
   } catch {
     throw Object.assign(new Error('invalid JSON body'), { status: 400 });
   }
@@ -164,7 +166,28 @@ export async function readBody(req, limit = 64 * 1024 * 1024) {
  */
 export function onClientGone(res) {
   const ac = new AbortController();
-  res.on('close', () => { if (!res.writableFinished) ac.abort(); });
+  const cleanup = () => {
+    if (typeof res?.off === 'function') {
+      res.off('close', onClose);
+      res.off('finish', onFinish);
+    } else if (typeof res?.removeListener === 'function') {
+      res.removeListener('close', onClose);
+      res.removeListener('finish', onFinish);
+    }
+  };
+  const onClose = () => {
+    cleanup();
+    if (!res.writableFinished) ac.abort();
+  };
+  const onFinish = () => cleanup();
+  if (typeof res?.once === 'function') {
+    res.once('close', onClose);
+    res.once('finish', onFinish);
+  } else if (typeof res?.on === 'function') {
+    res.on('close', onClose);
+    res.on('finish', onFinish);
+  }
+  ac.cleanup = cleanup;
   return ac;
 }
 
@@ -206,7 +229,7 @@ export function parseImportLines(text) {
           const m = /(sk-ant-sid02-[A-Za-z0-9_-]+|sk-ant-[A-Za-z0-9_-]+)/.exec(it.trim());
           if (m) items.push({ sessionKey: m[1], label: '' });
         } else if (typeof it === 'object') {
-          const sk = it.sessionKey || it.session_key || it.key || it.token || '';
+          const sk = it.sessionKey || it.session_key || it.key || it.token || it.cookie || '';
           if (sk && typeof sk === 'string' && sk.includes('sk-ant-')) {
             const m = /(sk-ant-sid02-[A-Za-z0-9_-]+|sk-ant-[A-Za-z0-9_-]+)/.exec(sk.trim());
             if (m) items.push({ sessionKey: m[1], label: String(it.label || it.name || it.remark || '').trim(), org: String(it.org || '').trim() });
@@ -238,7 +261,7 @@ export function parseImportLines(text) {
     if (line.startsWith('{') && line.endsWith('}')) {
       try {
         const obj = JSON.parse(line);
-        const sk = obj.sessionKey || obj.session_key || obj.key || obj.token || '';
+        const sk = obj.sessionKey || obj.session_key || obj.key || obj.token || obj.cookie || '';
         if (sk && typeof sk === 'string' && sk.includes('sk-ant-')) {
           const m = /(sk-ant-sid02-[A-Za-z0-9_-]+|sk-ant-[A-Za-z0-9_-]+)/.exec(sk.trim());
           if (m) {
@@ -334,7 +357,11 @@ async function attachHostedTools(hosted, body) {
         .map((t) => t?.name || t?.function?.name)
         .filter(Boolean);
       const existingSet = new Set(existing);
-      const lastSeg = (n) => n.slice(n.lastIndexOf('__') + 2).toLowerCase();
+      const lastSeg = (n) => {
+        const s = String(n || '');
+        const idx = s.lastIndexOf('__');
+        return (idx >= 0 ? s.slice(idx + 2) : s).toLowerCase();
+      };
       const existingSegs = new Set(existing.map(lastSeg));
       // 同名或同"工具段"已由客户端声明时跳过，避免同一能力重复声明
       const kept = extra.filter((t) => !existingSet.has(t.name) && !existingSegs.has(lastSeg(t.name)));
@@ -343,7 +370,11 @@ async function attachHostedTools(hosted, body) {
       if (dropped > 0) console.log('[hosted] 跳过 ' + dropped + ' 个与客户端声明重复的托管工具');
     }
     const section = await hosted.promptSection();
-    if (section && Array.isArray(body.messages)) body.messages.unshift({ role: 'system', content: section });
+    if (section && Array.isArray(body.messages)) {
+      const sysMsg = { role: 'system', content: section };
+      Object.defineProperty(sysMsg, Symbol.for('cfp.hosted_tools_section'), { value: true });
+      body.messages.unshift(sysMsg);
+    }
   } catch (e) {
     console.warn('[hosted] 注入托管工具失败:', String(e?.message || e).slice(0, 200));
   }
@@ -651,7 +682,7 @@ export async function handleStatic(req, res, url, context = {}) {
   // GET /healthz (需管理员权限)
   if (req.method === 'GET' && url.pathname === '/healthz') {
     const up = config?.upstream || ctx.UP || {};
-    const age = Math.round((Date.now() - (up?.web_cookie_at || 0)) / 1000);
+    const age = up?.web_cookie_at > 0 ? Math.max(0, Math.round((Date.now() - up.web_cookie_at) / 1000)) : null;
     const st = pool?.status ? pool.status() : (ctx.POOL?.status ? ctx.POOL.status() : { eligible_now: 0, accounts: [] });
     const upBase = up?.web_base || config?.defaultBase || ctx.DEFAULT_BASE || 'https://claude.ai';
     const models = engine?.completionEngine?.modelList ? engine.completionEngine.modelList() : (ctx.modelList ? ctx.modelList() : []);
@@ -819,11 +850,11 @@ export async function handleLogs(req, res, url, context = {}) {
     return sendJson(res, 200, { ok: true, ...result, stats });
   }
 
-  // POST /v1/operations/clear: 清空审计日志 (本机回环)
+  // POST /v1/operations/clear: 清空审计日志 (本机回环，或显式开启 ALLOW_REMOTE_ADMIN=1)
   if (url.pathname === '/v1/operations/clear' && req.method === 'POST') {
     const isLoopbackReq = auth.isLoopbackReq || ctx.isLoopbackReq;
-    if (isLoopbackReq && !isLoopbackReq(req)) {
-      return sendJson(res, 403, { error: { message: '清空操作日志需本机访问', type: 'permission_error' } });
+    if (isLoopbackReq && !isLoopbackReq(req) && process.env.ALLOW_REMOTE_ADMIN !== '1') {
+      return sendJson(res, 403, { error: { message: '清空操作日志需本机访问（远程部署请设置 ALLOW_REMOTE_ADMIN=1）', type: 'permission_error' } });
     }
     const clearOperations = logs.clearOperations || ctx.clearOperations;
     const logOperation = logs.logOperation || ctx.logOperation;
@@ -906,13 +937,28 @@ function restoreAccountLabels(rows, pool) {
 // --------------------------------------------------------------------------------
 // 4. handleAdmin: 账号、密钥、池配置与过CF管理控制器
 // --------------------------------------------------------------------------------
-export async function handleAdmin(req, res, url, body = null, context = {}) {
+export async function handleAdmin(req, res, url, body = null, context = {}, signal = null) {
   const ctx = resolveServerContext(context);
   const sendJson = makeJsonSender(ctx);
   // 管理路由请求体分级：普通路由 1MB，批量导入 / 新增账号 8MB
   const parseBodyRaw = ctx.readBody || readBody;
   const parseBody = r => parseBodyRaw(r, ADMIN_BODY_LIMIT);
   const parseImportBody = r => parseBodyRaw(r, ADMIN_IMPORT_BODY_LIMIT);
+  const BODY_ERROR = Symbol('body_error');
+  const readJsonBody = async (parser) => {
+    if (body != null) return body;
+    try {
+      const parsed = await parser(req);
+      return parsed ?? {};
+    } catch (e) {
+      if (e?.status === 413 || e?.status === 400) {
+        sendJson(res, e.status, { error: { message: e.message, type: 'invalid_request_error' } });
+        return BODY_ERROR;
+      }
+      throw e;
+    }
+  };
+  const sig = signal || ctx?.gone?.signal || undefined;
   const accounts = ctx.services?.accounts || ctx;
   const pool = ctx.services?.pool || accounts?.pool || ctx.POOL;
   const kyc = ctx.services?.kyc || ctx;
@@ -1106,14 +1152,14 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
     const rest = url.pathname.slice('/v1/accounts/'.length);
     const id = rest;
 
-    // 批量导入
+    // 批量导入 (本机回环，或显式开启 ALLOW_REMOTE_ADMIN=1)
     if (rest === 'batch-import' && req.method === 'POST') {
       const isLoopback = auth.isLoopbackReq || ctx.isLoopbackReq;
-      if (isLoopback && !isLoopback(req)) {
-        return sendJson(res, 403, { error: { message: '批量导入凭据只能在运行反代的机器上操作（需本机访问）', type: 'permission_error' } });
+      if (isLoopback && !isLoopback(req) && process.env.ALLOW_REMOTE_ADMIN !== '1') {
+        return sendJson(res, 403, { error: { message: '批量导入凭据只能在运行反代的机器上操作（远程部署请设置 ALLOW_REMOTE_ADMIN=1）', type: 'permission_error' } });
       }
-      let b;
-      try { b = body || await parseImportBody(req); } catch { b = {}; }
+      const b = await readJsonBody(parseImportBody);
+      if (b === BODY_ERROR) return true;
       let rawItems = [];
       const parseImportLinesFn = accounts.parseImportLines || ctx.parseImportLines || parseImportLines;
       if (Array.isArray(b.items)) {
@@ -1235,7 +1281,8 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
 
     // 清空全部冷却 / 重置受限状态
     if (rest === 'clear-cooldowns' && req.method === 'POST') {
-      const b = body || await parseBody(req).catch(() => ({}));
+      const b = await readJsonBody(parseBody);
+      if (b === BODY_ERROR) return true;
       const clearExhausted = !!b?.clearExhausted;
       const force = !!b?.force;
       const cleared = pool.clearAllCooldowns(clearExhausted, force);
@@ -1302,7 +1349,10 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
         }
         let r = null;
         if (mode !== 'org') {
-          r = await probeQuotaFn(probeAccount, { base: upBase, model: testModel, prompt: 'hi' });
+          r = await probeQuotaFn(probeAccount, {
+            base: upBase, model: testModel, prompt: 'hi', pool,
+            ...(sig ? { signal: sig } : {}),
+          });
           if (r?.limit) {
             pool.updateQuota(acct, { ...r.limit, rate_limits: r.rate_limits, probedAt: Date.now() }, { clearStaleExhausted: true });
           }
@@ -1344,6 +1394,7 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
           account: pool.status().accounts.find(x => x.id === acct.id),
         });
       } catch (e) {
+        if (sig?.aborted && e?.name === 'AbortError') throw e;
         const latencyMs = Date.now() - t0;
         const status = e.status || (/429/.test(e.message) ? 429 : 502);
         const rawErr = e.responseText || e.message || '';
@@ -1385,16 +1436,17 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
     if (req.method === 'POST' && id.endsWith('/quota')) {
       const acct = pool.get(id.slice(0, -'/quota'.length));
       if (!acct) return sendJson(res, 404, { error: { message: 'account not found', type: 'invalid_request_error' } });
-      const b = body || await parseBody(req).catch(() => ({}));
+      const b = await readJsonBody(parseBody);
+      if (b === BODY_ERROR) return true;
       const force = Boolean(b?.force || url.searchParams.get('force') === '1');
-      const probeQuotaFn = accounts.probeQuota || ctx.probeQuota;
+      const probeQuotaFn = accounts.probeQuota || ctx.probeQuota || probeQuota;
       const discoverOrgFn = accounts.discoverOrg || ctx.discoverOrg;
       const upBase = config.upstream?.web_base || ctx.UP?.web_base || 'https://claude.ai';
       const logOp = logs.logOperation || ctx.logOperation;
       const reqIp = (auth.getReqIp || ctx.getReqIp)(req);
 
       // 非强制查询且全池处于上游退避/探测保护期时，直接返回上次缓存读数；强制查询及任意单账号状态均可主动探测
-      const limiter = upstreamBackoffFor(pool);
+      const limiter = ctx.upstreamBackoff || upstreamBackoffFor(pool);
       const snapshot = pool.status();
       const row = snapshot.accounts.find(a => a.id === acct.id);
       if (!force && snapshot.upstream_backoff?.state && snapshot.upstream_backoff.state !== 'open') {
@@ -1426,7 +1478,7 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
             pool.set(acct.id, { org: d.org });
           }
         }
-        const r = await probeQuotaFn(probeAccount, { base: upBase });
+        const r = await probeQuotaFn(probeAccount, { base: upBase, pool, ...(sig ? { signal: sig } : {}) });
         if (r.limit) {
           pool.updateQuota(acct, { ...r.limit, rate_limits: r.rate_limits, probedAt: Date.now() }, { clearStaleExhausted: true });
         }
@@ -1461,6 +1513,7 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
           note: r.note,
         });
       } catch (e) {
+        if (sig?.aborted && e?.name === 'AbortError') throw e;
         const status = e.status || (/429/.test(e.message) ? 429 : 502);
         const classifyFn = ctx.classify || classify;
         const c = classifyFn(status, e.responseText || e.message);
@@ -1651,8 +1704,8 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
     if (isLoopback && !isLoopback(req)) {
       return sendJson(res, 403, { error: { message: '批量过CF会弹出本机浏览器窗口，只能在运行反代的机器上操作（需本机回环访问）', type: 'permission_error' } });
     }
-    let b;
-    try { b = body || await parseBody(req); } catch { b = {}; }
+    const b = await readJsonBody(parseBody);
+    if (b === BODY_ERROR) return true;
     const ids = Array.isArray(b?.ids) ? b.ids.filter(x => typeof x === 'string' && x) : [];
     if (!ids.length) {
       return sendJson(res, 400, { error: { message: 'ids 数组为空', type: 'invalid_request_error' } });
@@ -1680,7 +1733,19 @@ export async function handleAdmin(req, res, url, body = null, context = {}) {
     const fid = url.pathname.split('/')[3];
     const cfVerify = verify.cfVerify || ctx.CFVERIFY;
     const ok = cfVerify.cancel(fid);
-    return sendJson(res, ok ? 200 : 404, { ok, message: ok ? '已请求取消，当前账号完成后停止' : '流程不存在或已结束' });
+    if (!ok) {
+      return sendJson(res, 404, {
+        ok: false,
+        error: { message: '流程不存在或已结束', type: 'invalid_request_error' },
+        message: '流程不存在或已结束',
+      });
+    }
+    const cur = typeof cfVerify.state === 'function' ? cfVerify.state(fid) : null;
+    const isBatch = Boolean(cur?.batch);
+    return sendJson(res, 200, {
+      ok: true,
+      message: isBatch ? '已请求取消，当前账号完成后停止' : '已取消当前过CF流程',
+    });
   }
 
   // 7. 账号池配置 (/v1/pool)
@@ -1829,11 +1894,21 @@ export async function handleInference(req, res, url, body = null, ctx = null, co
       const result = await collectFn(run.events(), run.ctx);
       return sendJson(res, 200, ant2oaiTextFn(result, model, run.ctx));
     } catch (streamErr) {
+      const errorStatusFn = completionEngine.completionErrorStatus || srv.completionErrorStatus || defaultErrorStatus;
+      const errStatus = streamErr?.status ?? (ctx?.status >= 400 ? ctx.status : errorStatusFn(streamErr));
+      if (ctx) {
+        ctx.status = errStatus;
+        if (!ctx.error) ctx.error = streamErr?.message;
+      }
       run.release(false, streamErr.message);
-      if (b.stream && !res.writableEnded && !res.destroyed) {
-        const type = streamErr.status === 429 ? 'rate_limit_error' : 'proxy_error';
-        try { res.write(`data: ${JSON.stringify({ error: { message: streamErr.message, type } })}\n\n`); } catch {}
-        try { res.end(); } catch {}
+      if (b.stream) {
+        if (streamErr?.kind !== 'client_gone' && !res.writableEnded && !res.destroyed) {
+          const type = errStatus === 429 ? 'rate_limit_error' : 'proxy_error';
+          try { res.write(`data: ${JSON.stringify({ error: { message: streamErr.message, type } })}\n\n`); } catch {}
+          try { res.write('data: [DONE]\n\n'); } catch {}
+          try { res.end(); } catch {}
+        }
+        return;
       }
       throw streamErr;
     } finally {
@@ -1865,6 +1940,8 @@ export async function handleInference(req, res, url, body = null, ctx = null, co
     const id = newRespIdFn ? newRespIdFn() : `resp_${randomUUID().replace(/-/g, '')}`;
     const stream = rb.stream === true;
 
+    const baseMessages = chat.messages;
+    chat.messages = chat.messages.map(m => ({ ...m }));
     const runCompletionFn = completionEngine.runCompletion ? (...a) => completionEngine.runCompletion(...a) : srv.runCompletion;
     const { hosted, audit } = hostedSetup(srv, req);
     await attachHostedTools(hosted, chat);
@@ -1884,7 +1961,7 @@ export async function handleInference(req, res, url, body = null, ctx = null, co
         stopHeartbeat = heartbeatFn ? heartbeatFn(res, 'responses') : null;
       }
       const sendResponsesResultFn = responseAdapter.sendResponsesResult || srv.sendResponsesResult;
-      return await sendResponsesResultFn(res, run, model, id, rb, chat.messages, req.keyScope);
+      return await sendResponsesResultFn(res, run, model, id, rb, baseMessages, req.keyScope);
     } catch (e) {
       run.release(false, e.message);
       throw e;
@@ -2013,6 +2090,8 @@ export async function handleInference(req, res, url, body = null, ctx = null, co
         const stopHeartbeat = heartbeatFn ? heartbeatFn(res, 'anthropic') : () => {};
         const summaryBlocks = new Set();
         const blockIndexMap = new Map();
+        const openBlocks = new Set();
+        const suppressedThinkingIndices = new Set();
         const declaredToolNames = (run.upBody?.tools || []).map(t => t?.name).filter(Boolean);
         let hasExtractedTools = false;
         let nextBlockIndex = 0;
@@ -2033,17 +2112,20 @@ export async function handleInference(req, res, url, body = null, ctx = null, co
           if (!text) return false;
           const extracted = allowFallback && text.trigger !== -1 && declaredToolNames.length
             ? extractPseudoToolCalls(text.value, declaredToolNames) : null;
-          await writeText(extracted?.toolCalls.length ? extracted.cleanText : text.value);
+          await writeText((extracted?.toolCalls.length || extracted?.rejectedSandboxCalls?.length) ? extracted.cleanText : text.value);
           await send({ type: 'content_block_stop', index: text.index });
+          openBlocks.delete(text.index);
           text = null;
           for (const tc of extracted?.toolCalls || []) {
             hasExtractedTools = true;
             const index = nextBlockIndex++;
             await send({ type: 'content_block_start', index,
               content_block: { type: 'tool_use', id: tc.id, name: tc.function.name, input: {} } });
+            openBlocks.add(index);
             await send({ type: 'content_block_delta', index,
               delta: { type: 'input_json_delta', partial_json: tc.function.arguments } });
             await send({ type: 'content_block_stop', index });
+            openBlocks.delete(index);
           }
           return !!extracted?.toolCalls.length;
         };
@@ -2076,25 +2158,35 @@ export async function handleInference(req, res, url, body = null, ctx = null, co
             if (ev.type === 'content_block_start') {
               // A new block must not overtake buffered text or its stop event.
               await flushText(true);
+              const cb = ev.content_block || {};
+              if (thinkingDisabled && (cb.type === 'thinking' || cb.type === 'redacted_thinking')) {
+                if (typeof ev.index === 'number') suppressedThinkingIndices.add(ev.index);
+                continue;
+              }
               const outIdx = nextBlockIndex++;
               if (typeof ev.index === 'number') blockIndexMap.set(ev.index, outIdx);
-              const cb = ev.content_block || {};
               if (cb.type === 'text' && declaredToolNames.length && !ev[Symbol.for('cfp.unsupported_tool_meta')]) {
                 text = {
                   upstreamIndex: ev.index, index: outIdx, value: '', sent: 0,
                   trigger: -1, ignoredTriggerUntil: 0, closed: false,
                 };
                 await send({ ...ev, index: outIdx, content_block: { ...cb, text: '' } });
+                openBlocks.add(outIdx);
                 await appendText(cb.text || '');
                 continue;
               }
               await send({ ...ev, index: outIdx });
+              openBlocks.add(outIdx);
               continue;
             }
             if (ev.type === 'content_block_delta') {
+              if (typeof ev.index === 'number' && suppressedThinkingIndices.has(ev.index)) {
+                continue;
+              }
               const outIdx = mapIdx(ev.index);
               const d = ev.delta || {};
               if (d.type === 'thinking_summary_delta' || d.type === 'thinking_delta') {
+                if (thinkingDisabled) continue;
                 const s = d.type === 'thinking_delta' ? (d.thinking || '') : (d.summary?.summary || '');
                 if (s) {
                   await send({ type: 'content_block_delta', index: outIdx,
@@ -2111,12 +2203,18 @@ export async function handleInference(req, res, url, body = null, ctx = null, co
               continue;
             }
             if (ev.type === 'content_block_stop') {
+              if (typeof ev.index === 'number' && suppressedThinkingIndices.has(ev.index)) {
+                suppressedThinkingIndices.delete(ev.index);
+                continue;
+              }
               if (text?.upstreamIndex === ev.index) {
                 text.closed = true;
                 await flushText(true);
                 continue;
               }
-              await send(typeof ev.index === 'number' ? { ...ev, index: mapIdx(ev.index) } : ev);
+              const outIdx = typeof ev.index === 'number' ? mapIdx(ev.index) : ev.index;
+              await send(typeof ev.index === 'number' ? { ...ev, index: outIdx } : ev);
+              openBlocks.delete(outIdx);
               continue;
             }
             if (ev.type === 'message_delta' && ev.delta?.stop_reason) {
@@ -2146,6 +2244,10 @@ export async function handleInference(req, res, url, body = null, ctx = null, co
           if (e.kind !== 'client_gone' && !res.destroyed && !res.writableEnded) {
             console.warn(`[gateway] Messages mid-stream error: status=${errStatus} code=${e.code || e.kind || ''} cause=${e.transportCause || e.cause?.code || ''} phase=${e.transportPhase || ''} partial=${e.partialFrame ? 1 : 0} msg=${String(e.message || e).slice(0, 300)}`);
             try {
+              for (const idx of openBlocks) {
+                await send({ type: 'content_block_stop', index: idx });
+              }
+              openBlocks.clear();
               const type = errStatus === 429 ? 'rate_limit_error' : 'api_error';
               await send({ type: 'error', error: { type, message: e.message } });
             } catch (err) {
@@ -2307,14 +2409,14 @@ export async function dispatchRequest(req, res, context = {}) {
 
   const isKeysPath = url.pathname === '/v1/keys' || url.pathname.startsWith('/v1/keys/');
 
-  if (inference && req.apiKey !== legacyKeyObj && keys?.noteRequest) {
+  const api = req.method === 'POST' && COMPLETION_APIS.get(url.pathname);
+  if (api && req.apiKey !== legacyKeyObj && keys?.noteRequest) {
     const getReqIpFn = auth.getReqIp || ctx.getReqIp;
     keys.noteRequest(req.apiKey, getReqIpFn ? getReqIpFn(req) : '');
   }
 
   const clientGoneFn = auth.onClientGone || ctx.onClientGone || onClientGone;
   const gone = isKeysPath ? null : clientGoneFn(res);
-  const api = req.method === 'POST' && COMPLETION_APIS.get(url.pathname);
   const usage = api ? { api, startedAt: Date.now(), attempts: 0, input_tokens: 0, output_tokens: 0 } : null;
 
   // 核心模型与推理端点（供下方路由匹配与错误脱敏判定共用）
@@ -2348,7 +2450,7 @@ export async function dispatchRequest(req, res, context = {}) {
     const isCfVerifyPath = url.pathname.startsWith('/v1/cfverify/');
     const isPoolPath = url.pathname === '/v1/pool';
     if (isAccountsPath || isCfVerifyPath || isPoolPath) {
-      return orNotFound(await handleAdmin(req, res, url, null, ctx));
+      return orNotFound(await handleAdmin(req, res, url, null, ctx, gone?.signal));
     }
 
     // 8. 审计与用量流水
@@ -2365,7 +2467,7 @@ export async function dispatchRequest(req, res, context = {}) {
 
     return sendJson(res, 404, { error: { message: 'not found', type: 'invalid_request_error' } });
   } catch (e) {
-    const errorStatusFn = completionEngine?.completionErrorStatus || ctx.completionErrorStatus || (() => 500);
+    const errorStatusFn = completionEngine?.completionErrorStatus || ctx.completionErrorStatus || defaultErrorStatus;
     if (usage) {
       usage.status ??= errorStatusFn(e);
       usage.error = e.message;
@@ -2412,11 +2514,12 @@ export async function dispatchRequest(req, res, context = {}) {
     return sendJson(res, code, {
       error: {
         message: msg,
-        type: code === 401 ? 'authentication_error' : code === 429 ? 'rate_limit_error' : 'proxy_error',
+        type: code === 401 ? 'authentication_error' : code === 429 ? 'rate_limit_error' : (code >= 400 && code < 500 ? 'invalid_request_error' : 'proxy_error'),
         hint,
       },
     }, retryAfter ? { 'retry-after': String(retryAfter) } : undefined);
   } finally {
+    gone?.cleanup?.();
     if (usage) {
       const status = gone.signal.aborted ? 499 : (usage.status ?? res.statusCode);
       const error = status === 499 ? 'client disconnected' : usage.error || (status >= 400 ? http.STATUS_CODES[status] : '');

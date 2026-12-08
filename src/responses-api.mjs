@@ -527,15 +527,18 @@ export async function sendResponsesResult(res, run, model, id, rb = {}, baseMess
   const shell = (status, output, usage) => respShell(rb, model, id, created, status, output, usage);
 
   let aborted = false;
-  const onClientDisconnect = () => {
-    aborted = true;
+  const closeUpstreamStream = () => {
+    try { run?.stream?.cancel?.().catch?.(() => {}); } catch {}
     try { run?.stream?.destroy?.(); } catch {}
+  };
+  const onClientDisconnect = () => {
+    if (res?.writableEnded || res?.writableFinished) return;
+    aborted = true;
+    closeUpstreamStream();
     try { run?.release?.(false, 'client disconnected'); } catch {}
   };
-  if (rb.stream === true) {
-    res?.once?.('close', onClientDisconnect);
-    res?.once?.('error', onClientDisconnect);
-  }
+  res?.once?.('close', onClientDisconnect);
+  res?.once?.('error', onClientDisconnect);
 
   const send = rb.stream === true ? async (type, payload) => {
     if (aborted || res?.destroyed || res?.writableEnded) return false;
@@ -601,6 +604,7 @@ export async function sendResponsesResult(res, run, model, id, rb = {}, baseMess
 
   const flushFallbackToolsIfNeeded = async (finalizeSegment = false) => {
     if (aborted || !text) return;
+    let outText = text;
     if (pseudoToolMode || findToolCallTrigger(text) !== -1) {
       const extracted = extractPseudoToolCalls(text, declaredNames);
       if (extracted.toolCalls.length > 0) {
@@ -649,20 +653,73 @@ export async function sendResponsesResult(res, run, model, id, rb = {}, baseMess
         resetTextSegment();
         return;
       }
+      if (extracted.rejectedSandboxCalls?.length > 0) {
+        outText = extracted.cleanText;
+        text = outText;
+        pseudoToolMode = false;
+        ignoredTriggerUntil = 0;
+        if (sentTextLength > outText.length) sentTextLength = outText.length;
+      } else {
+        pseudoToolMode = false;
+      }
     }
     // 未发现伪工具，将缓冲区剩余文本补发
-    if (text.length > sentTextLength) {
+    if (outText.length > sentTextLength) {
       await ensureMsgRef();
       await send?.('response.output_text.delta', {
         item_id: msgRef.item.id, output_index: msgRef.index, content_index: 0,
-        delta: text.slice(sentTextLength), logprobs: [],
+        delta: outText.slice(sentTextLength), logprobs: [],
       });
-      sentTextLength = text.length;
+      sentTextLength = outText.length;
     }
     if (finalizeSegment) {
-      await closeCurrentMsg(text);
-      allCleanText += text;
+      await closeCurrentMsg(outText);
+      allCleanText += outText;
       resetTextSegment();
+    }
+  };
+
+  const appendTextDelta = async (chunk) => {
+    if (!chunk) return;
+    const from = Math.max(ignoredTriggerUntil, text.length - SAFE_WINDOW);
+    text += chunk;
+    if (pseudoToolMode) {
+      // 处于伪工具拦截状态，静默缓冲，不向客户端发 content
+      return;
+    }
+    let toolIdx = -1;
+    let scanFrom = from;
+    while (scanFrom < text.length) {
+      const rel = findToolCallTrigger(text.slice(scanFrom));
+      if (rel === -1) break;
+      const absIdx = scanFrom + rel;
+      if (!isInsideCodeFence(text, absIdx)) {
+        toolIdx = absIdx;
+        break;
+      }
+      ignoredTriggerUntil = Math.max(ignoredTriggerUntil, absIdx + 1);
+      scanFrom = absIdx + 1;
+    }
+    if (toolIdx !== -1) {
+      pseudoToolMode = true;
+      if (toolIdx > sentTextLength) {
+        await ensureMsgRef();
+        await send?.('response.output_text.delta', {
+          item_id: msgRef.item.id, output_index: msgRef.index, content_index: 0,
+          delta: text.slice(sentTextLength, toolIdx), logprobs: [],
+        });
+        sentTextLength = toolIdx;
+      }
+    } else {
+      const safeLen = Math.max(0, text.length - SAFE_WINDOW);
+      if (safeLen > sentTextLength) {
+        await ensureMsgRef();
+        await send?.('response.output_text.delta', {
+          item_id: msgRef.item.id, output_index: msgRef.index, content_index: 0,
+          delta: text.slice(sentTextLength, safeLen), logprobs: [],
+        });
+        sentTextLength = safeLen;
+      }
     }
   };
 
@@ -675,7 +732,8 @@ export async function sendResponsesResult(res, run, model, id, rb = {}, baseMess
         case 'ping': {
           if (rb.stream === true && !res?.destroyed && !res?.writableEnded) {
             res?._markSseActivity?.();
-            await safeWrite(res, ': keep-alive\n\nevent: ping\ndata: {"type":"ping"}\n\n');
+            const ok = await safeWrite(res, ': keep-alive\n\n');
+            if (!ok) aborted = true;
           }
           break;
         }
@@ -692,8 +750,18 @@ export async function sendResponsesResult(res, run, model, id, rb = {}, baseMess
             await send?.('response.reasoning_summary_part.added', {
               item_id: item.id, output_index: index, summary_index: 0, part: item.summary[0],
             });
+            if (cb.thinking) {
+              item.summary[0].text += cb.thinking;
+              await send?.('response.reasoning_summary_text.delta', {
+                item_id: item.id, output_index: index, summary_index: 0,
+                delta: cb.thinking,
+              });
+            }
+          } else if (cb.type === 'text') {
+            if (cb.text) await appendTextDelta(cb.text);
           } else if (cb.type === 'tool_use') {
             await flushFallbackToolsIfNeeded(true);
+            if (aborted) break;
             const item = {
               type: 'function_call', id: newItemId('fc'),
               call_id: cb.id || newItemId('call'), name: cb.name || 'unknown',
@@ -704,52 +772,25 @@ export async function sendResponsesResult(res, run, model, id, rb = {}, baseMess
             slot.set(ev.index, { item, index });
             lastItem = item;
             await send?.('response.output_item.added', { output_index: index, item: { ...item } });
+            const inlineArgs = typeof cb.input === 'string'
+              ? cb.input
+              : (cb.input && typeof cb.input === 'object' && Object.keys(cb.input).length > 0
+                ? JSON.stringify(cb.input)
+                : '');
+            if (inlineArgs) {
+              item.arguments += inlineArgs;
+              await send?.('response.function_call_arguments.delta', {
+                item_id: item.id, output_index: index,
+                delta: inlineArgs,
+              });
+            }
           }
           break;
         }
         case 'content_block_delta': {
           const d = ev.delta || {};
           if (d.type === 'text_delta' && d.text) {
-            const from = Math.max(ignoredTriggerUntil, text.length - SAFE_WINDOW);
-            text += d.text;
-            if (pseudoToolMode) {
-              // 处于伪工具拦截状态，静默缓冲，不向客户端发 content
-            } else {
-              let toolIdx = -1;
-              let scanFrom = from;
-              while (scanFrom < text.length) {
-                const rel = findToolCallTrigger(text.slice(scanFrom));
-                if (rel === -1) break;
-                const absIdx = scanFrom + rel;
-                if (!isInsideCodeFence(text, absIdx)) {
-                  toolIdx = absIdx;
-                  break;
-                }
-                ignoredTriggerUntil = Math.max(ignoredTriggerUntil, absIdx + 1);
-                scanFrom = absIdx + 1;
-              }
-              if (toolIdx !== -1) {
-                pseudoToolMode = true;
-                if (toolIdx > sentTextLength) {
-                  await ensureMsgRef();
-                  await send?.('response.output_text.delta', {
-                    item_id: msgRef.item.id, output_index: msgRef.index, content_index: 0,
-                    delta: text.slice(sentTextLength, toolIdx), logprobs: [],
-                  });
-                  sentTextLength = toolIdx;
-                }
-              } else {
-                const safeLen = Math.max(0, text.length - SAFE_WINDOW);
-                if (safeLen > sentTextLength) {
-                  await ensureMsgRef();
-                  await send?.('response.output_text.delta', {
-                    item_id: msgRef.item.id, output_index: msgRef.index, content_index: 0,
-                    delta: text.slice(sentTextLength, safeLen), logprobs: [],
-                  });
-                  sentTextLength = safeLen;
-                }
-              }
-            }
+            await appendTextDelta(d.text);
           } else if (d.type === 'thinking_summary_delta' || d.type === 'thinking_delta') {
             const s = d.type === 'thinking_delta' ? (d.thinking || '') : (d.summary?.summary || '');
             const rs = rsSlot.get(ev.index);
@@ -793,13 +834,11 @@ export async function sendResponsesResult(res, run, model, id, rb = {}, baseMess
     if (!res.destroyed && !res.writableEnded) res?.end?.();
     return response;
   } finally {
-    if (rb.stream === true) {
-      res?.removeListener?.('close', onClientDisconnect);
-      res?.removeListener?.('error', onClientDisconnect);
-      if (aborted) {
-        try { run?.stream?.destroy?.(); } catch {}
-        try { run?.release?.(false, 'client aborted'); } catch {}
-      }
+    res?.removeListener?.('close', onClientDisconnect);
+    res?.removeListener?.('error', onClientDisconnect);
+    if (aborted) {
+      closeUpstreamStream();
+      try { run?.release?.(false, 'client aborted'); } catch {}
     }
   }
 
@@ -827,6 +866,7 @@ export async function sendResponsesResult(res, run, model, id, rb = {}, baseMess
       await send?.('response.output_text.done', { ...ref, content_index: 0, text, logprobs: [] });
       await send?.('response.content_part.done', { ...ref, content_index: 0, part });
     } else if (item.type === 'function_call') {
+      if (!item.arguments) item.arguments = '{}';
       await send?.('response.function_call_arguments.done', { ...ref, arguments: item.arguments });
     }
     await send?.('response.output_item.done', { output_index: index, item });

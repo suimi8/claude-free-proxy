@@ -53,7 +53,7 @@ docker run -d --name claude-free-proxy --restart unless-stopped \
   -p 127.0.0.1:8787:8787 -v proxy-data:/app/data claude-free-proxy
 ```
 
-管理接口按进程看到的来源地址判断是否来自回环。桥接网络可能把宿主请求显示为非回环来源。如果需要从宿主管理，请保持端口只发布到 `127.0.0.1`，确认容器网络受信后设置 `ALLOW_REMOTE_ADMIN=1`，再运行 `docker compose up -d` 重新创建容器。管理请求仍需提供管理 Key。
+管理接口按进程看到的来源地址判断是否来自回环。桥接网络或远程服务器部署会把客户端请求显示为非回环来源。如果需要从宿主或远程浏览器管理（包括 WebUI 登录、账号管理、**批量导入凭据**及**清空操作日志**），请确认网络受信后设置 `ALLOW_REMOTE_ADMIN=1` 再重启服务或重建容器；管理请求仍需提供管理 Key（建议搭配防火墙白名单或 HTTPS 反向代理，避免明文暴露公网）。仅涉及在宿主弹起桌面浏览器的「过 CF」与「打开网页端」操作保持本机回环限制。
 
 ## 版本与更新
 
@@ -153,21 +153,21 @@ for chunk in response:
 ### `pi-ai stream idle timeout` 或 `upstream stopped making progress`
 
 - `重试延迟：500 毫秒` 表示客户端计划多久后再试。`pi-ai stream idle timeout after 300000ms` 表示客户端的五分钟空闲计时器已到期。记录报错时间，对照 WebUI 中该请求的耗时与状态。
-- 遇到 `upstream stopped making progress` 时，检查错误中的 `phase` 和 `timeout_ms`。普通阶段默认允许 180 秒没有协议进展。收到思考块或思考摘要后，网关默认允许 600 秒，直到收到非空正文、工具调用或结束原因。心跳只表示连接活动。`last_byte_age_ms` 给出距最近收到上游数据的毫秒数。显式设置 `SSE_IDLE_TIMEOUT_MS` 会覆盖两种默认值，可用 `SSE_THINKING_IDLE_TIMEOUT_MS` 单独指定思考阶段的上限（毫秒）。
+- 遇到 `upstream stopped making progress` 时，检查错误中的 `phase` 和 `timeout_ms`。下游 HTTP 服务已关闭 5 分钟整请求硬超时（`requestTimeout = 0`）并开启 65s Keep-Alive；上游响应头超时默认 180 秒（可用 `UPSTREAM_HEADERS_TIMEOUT_MS` 调整）。SSE 阶段默认配置为：普通阶段 `SSE_IDLE_TIMEOUT_MS=180000`、首事件 `SSE_FIRST_EVENT_TIMEOUT_MS=120000`、思考阶段上限 `SSE_THINKING_IDLE_TIMEOUT_MS=300000`、静默断流探测 `SSE_SILENT_TIMEOUT_MS=90000`、工具块收尾宽限 `TOOL_PING_GRACE_MS=30000`（单位均为毫秒）。心跳只表示连接活动，`last_byte_age_ms` 给出距最近收到上游数据的毫秒数。
 
 ### `transport interrupted`、工具参数缺失或命令出现在正文
 
 并发代理可以共享一个调用 Key。网关会把同一条上游消息重复发送的起始事件合并为一个。若两个起始事件的消息身份冲突，网关只在尚未交付输出时重新建立一次请求。已交付输出的请求会返回流错误，以免客户端重复执行工具。
 
-默认 `CACHE_MODE=stats` 只统计前缀命中。启用 `CACHE_MODE=reuse` 时，纯文本续写需要显式会话标识和完整匹配的历史，每个父消息只供一个请求续写。并发分支及工具请求使用各自的上游会话。
+默认 `CACHE_MODE=stats` 只统计前缀命中。启用 `CACHE_MODE=reuse` 时，纯文本续写需要显式会话标识和完整匹配的历史，每个父消息只供一个请求续写（续写内容会自动做终端噪点与提示词标记转义，瞬时失败保留句柄，上游会话过期 400/404 自动回退新建对话）。长对话超过 `maxContextTokens`（默认 `140000`）时会自动触发三阶段上下文预算压缩并保持工具参数为合法 JSON；`/v1/messages` 在传入 `thinking: { type: "disabled" }` 时会在流式与非流式路径同步抑制思考块输出。
 
-`transport interrupted` 表示网关在收到完整的上游结束事件前丢失了数据流。流式请求可能已经返回 HTTP 200，仍需读取末尾的 Chat `error`、Responses `response.failed` 或 Messages `error` 事件。
+`transport interrupted` 表示网关在收到完整的上游结束事件前丢失了数据流。流式请求可能已经返回 HTTP 200，仍需读取末尾的 Chat `error`（附带 `[DONE]` 收尾）、Responses `response.failed` 或 Messages `error`（发送前会自动闭合未结束内容块）事件。
 
-遇到 `invalid tool delta` 时，检查客户端发送的工具名、参数声明和返回的错误。网关交付工具调用前会校验工具块、JSON 对象和声明的必填参数。正文里出现 `[TOOL_CALL …]`、`<function_calls>` 等标记时，只有其中工具名已在本请求的 tools 中声明才会被转换为工具调用；未声明的工具名不会下发，原样作为正文。涉及写文件、运行命令等操作时，先核对实际结果，再决定是否重试。
+遇到 `invalid tool delta` 时，检查客户端发送的工具名、参数声明和返回的错误。网关交付工具调用前会校验工具块、JSON 对象和声明的必填参数。正文里出现 `[TOOL_CALL …]`、`<function_calls>`、`<tool_call>` 等标记时，只有其中工具名已在本请求的 tools 中声明才会被转换为工具调用并按匹配区间剥离（保留调用前后的正常正文）；未声明的沙箱工具会自动别名映射或透明纠偏重试。涉及写文件、运行命令等操作时，先核对实际结果，再决定是否重试。
 
 ### `429 no eligible account available`
 
-在「账号池」检查是否有已启用且当前可用的账号。若账号处于冷却期，按返回的恢复时间再试。若同一时段有多个请求，检查并发占用。
+在「账号池」检查是否有已启用且当前可用的账号。单账号默认并发上限为 `1`（推荐保持为 `1`，避免触发免费账号 `concurrent_limit_reached`）。首字输出前遇到 429 且池内仍有健康备选账号时，网关会自动冷却当前账号并无缝换号，不锁死全池；账号恢复成功后立即清除历史 429 降权标记。限流恢复时间同时支持标准 `Retry-After` 与 `x-ratelimit-reset` 兜底解析。若同一时段有多个请求，检查并发占用或等待返回的恢复时间再试。
 
 ## 数据备份与升级
 
@@ -192,7 +192,7 @@ node magpie-plugin/tools/import-accounts.mjs ./accounts.json
 核心兼容特性：
 
 - **零运行时依赖**：直接运行在 Magpie / Bun 插件宿主内，完整复用反代核心协议与事件校验逻辑。
-- **多账号轮询与 429 自动换号**：由 Magpie 调度多账号并发与跨账号 failover，支持 5h/7d 用量窗口主动探测、`Retry-After` 透传与 Cloudflare 风暴熔断退避。
+- **多账号轮询与 429 自动换号**：由 Magpie 调度多账号并发（默认单账号并发 `1`）与跨账号 failover，支持 5h/7d 用量窗口主动探测、HTTP/流内 SSE 429 统一识别与 `Retry-After` / `x-ratelimit-reset` 透传、图片上传 429 换号及 Cloudflare 风暴熔断退避。
 - **维护与浏览器验证工具**：内置 `cf-verify`（过 CF 人机验证）、`kyc-check`（只读查组织 KYC 状态）、`open-web` 卡片快捷操作及 CLI 批量工具（`tools/cf-verify.mjs`、`tools/kyc-check.mjs`）。
 - **可选扩展能力**：支持 `reuseConversation`（上游纯文本会话复用）及代理侧托管工具（MCP、skills、`tool_search`、内置 `web_search` / `web_fetch`）。
 - **Claude Code / Codex 工具调用兼容**：自动转换 Claude Web 沙箱工具别名（`str_replace` → `Edit`、`view` → `Read`、`create_file` → `Write`、`bash_tool` → `Bash` / `exec_command`），内置 Codex `view_image` 误选防护与纯文本 JSON 工具数组 / XML / `[TOOL_CALL]` 兜底提取。
@@ -201,8 +201,8 @@ node magpie-plugin/tools/import-accounts.mjs ./accounts.json
 
 ```sh
 node magpie-plugin/tools/sync-check.mjs   # 校验核心模块同步与零依赖不变量
-node magpie-plugin/test/check.mjs         # Node 端到端测试（31 场景）
-bun magpie-plugin/test/check.mjs          # Bun 端到端测试（31 场景）
+node magpie-plugin/test/check.mjs         # Node 端到端测试（A–AJ 全场景）
+bun magpie-plugin/test/check.mjs          # Bun 端到端测试（A–AJ 全场景）
 ```
 
 ## 项目结构

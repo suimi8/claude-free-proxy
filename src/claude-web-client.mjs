@@ -109,17 +109,31 @@ export function parseLimitReason(text) {
   return m ? m[1] : '';
 }
 
+function getHeader(headers, name) {
+  if (!headers || typeof headers !== 'object') return null;
+  if (typeof headers.get === 'function') return headers.get(name);
+  const target = name.toLowerCase();
+  if (Object.hasOwn(headers, name)) return headers[name];
+  if (Object.hasOwn(headers, target)) return headers[target];
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === target) return v;
+  }
+  return null;
+}
+
 /**
  * 把上游状态码/正文归类成 { kind, retryable, resetsAt, reason }，供池做冷却与 failover 决策
  * @param {number|null} status
  * @param {string} text
+ * @param {Headers|Record<string, string>|null} [headers]
  * @returns {{ kind: string, retryable: boolean, resetsAt?: number|null, reason?: string }}
  */
-export function classify(status, text) {
+export function classify(status, text, headers = null) {
   if ((status === 403 || status === 401) && /"error_code"\s*:\s*"account_session_invalid"/.test(text || '')) {
     return { kind: 'session_invalid', retryable: false };
   }
-  if (isChallenge(text)) return { kind: 'challenge', retryable: true };
+  const cfMitigated = String(getHeader(headers, 'cf-mitigated') ?? '').toLowerCase() === 'challenge';
+  if (cfMitigated || isChallenge(text)) return { kind: 'challenge', retryable: true };
   if (status === 429) {
     // 上游有两种 429：账号并发满（concurrent_limit_reached，resetsAt 为 null）与
     // 配额用尽（exceeded_limit，resetsAt 是具体时间戳）。实测语料：并发型 103/103 含
@@ -170,8 +184,35 @@ export function isSocketResetError(e) {
     code === 'ECONNRESET' ||
     code === 'ECONNABORTED' ||
     code === 'EPIPE' ||
-    code === 'ETIMEDOUT' ||
     /other side closed|socket|econnreset|und_err_socket|broken pipe/i.test(msg);
+}
+
+function createHeaderTimeoutSignal(parentSignal, timeoutMs) {
+  const ctl = new AbortController();
+  let timedOut = false;
+  const onParentAbort = () => ctl.abort(parentSignal?.reason);
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      ctl.abort(parentSignal.reason);
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+  const timer = timeoutMs > 0
+    ? setTimeout(() => {
+        timedOut = true;
+        ctl.abort(new Error(`upstream header timeout after ${timeoutMs}ms`));
+      }, timeoutMs)
+    : null;
+  timer?.unref?.();
+  return {
+    signal: ctl.signal,
+    timedOut: () => timedOut,
+    clear() {
+      if (timer) clearTimeout(timer);
+      if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
+    },
+  };
 }
 
 /**
@@ -202,20 +243,84 @@ export async function upstreamFetch(url, init = {}, attempts = 2) {
   throw lastErr;
 }
 
+const MAX_RATE_LIMIT_RESET_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * 解析 x-ratelimit-reset / ratelimit-reset 响应头：
+ * 支持 epoch 毫秒 (>= 1e12)、epoch 秒 (>= 1e9)、相对秒数 (<= 86400) 以及 ISO/HTTP 日期字符串，
+ * 并限制在 [now, now + 24h] 合理区间内，避免 epoch 秒被误当成相对秒数导致几十年锁定。
+ * @param {string|number|null|undefined} value
+ * @param {number} [now=Date.now()]
+ * @returns {number|undefined}
+ */
+export function parseRateLimitReset(value, now = Date.now()) {
+  if (value == null) return undefined;
+  let until = NaN;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value < 0 || value >= 1e15) return undefined;
+    if (value >= 1e12) until = Math.ceil(value);
+    else if (value >= 1e9) until = Math.ceil(value * 1000);
+    else if (value <= 86400) until = now + Math.ceil(value * 1000);
+    else return undefined;
+  } else if (typeof value === 'string') {
+    const text = value.trim();
+    if (!text) return undefined;
+    if (/^\d+(?:\.\d+)?$/.test(text)) {
+      const n = Number(text);
+      if (!Number.isFinite(n) || n < 0 || n >= 1e15) return undefined;
+      if (n >= 1e12) until = Math.ceil(n);
+      else if (n >= 1e9) until = Math.ceil(n * 1000);
+      else if (n <= 86400) until = now + Math.ceil(n * 1000);
+      else return undefined;
+    } else if (
+      /[a-z]{3}.*\d{2}:\d{2}:\d{2}/i.test(text) ||
+      /^\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i.test(text)
+    ) {
+      until = Date.parse(text);
+    } else {
+      return undefined;
+    }
+  } else {
+    return undefined;
+  }
+  if (!Number.isSafeInteger(until) || Math.abs(until) > 8.64e15) return undefined;
+  return Math.min(Math.max(now, until), now + MAX_RATE_LIMIT_RESET_WINDOW_MS);
+}
+
+function resolveUpstreamRetryAt(retryAfter, headers, now = Date.now()) {
+  const retryAfterHeader = (typeof retryAfter === 'string' || typeof retryAfter === 'number')
+    ? String(retryAfter)
+    : getHeader(headers, 'retry-after');
+  if (retryAfterHeader != null) {
+    const parsed = parseRetryAfter(String(retryAfterHeader), now);
+    if (parsed !== undefined) return parsed;
+  }
+  for (const key of ['x-ratelimit-reset', 'ratelimit-reset']) {
+    const resetVal = getHeader(headers, key);
+    if (resetVal != null) {
+      const parsed = parseRateLimitReset(resetVal, now);
+      if (parsed !== undefined) return parsed;
+    }
+  }
+  return undefined;
+}
+
 /**
  * 封装上游错误并附加分类诊断字段
  * @param {string} msg
  * @param {number} status
  * @param {string} text
  * @param {string|null} [retryAfter]
+ * @param {Headers|Record<string, string>|null} [headers]
  * @returns {Error}
  */
-export function upstreamError(msg, status, text, retryAfter = null) {
-  const { kind, retryable, resetsAt, reason } = classify(status, text);
+export function upstreamError(msg, status, text, retryAfter = null, headers = null) {
+  const hdrs = headers || (retryAfter && typeof retryAfter === 'object' ? retryAfter : null);
+  const { kind, retryable, resetsAt, reason } = classify(status, text, hdrs);
   return Object.assign(new Error(msg), {
-    status, kind: status === 429 && kind === 'challenge' ? 'rate_limit' : kind,
+    status, kind,
     retryable: status !== 429 && retryable, resetsAt, reason,
-    upstreamRetryAt: status === 429 ? parseRetryAfter(retryAfter) : undefined,
+    upstreamRetryAt: status === 429 ? resolveUpstreamRetryAt(retryAfter, hdrs) : undefined,
   });
 }
 
@@ -240,12 +345,27 @@ export function paceUpstreamDelay(now = Date.now()) {
   return slot - now;
 }
 
-async function paceUpstream(signal) {
+export async function paceUpstream(signal) {
+  if (signal?.aborted) throw clientGoneError();
   const wait = paceUpstreamDelay();
-  if (wait > 0) {
-    await new Promise(resolve => setTimeout(resolve, wait));
-    signal?.throwIfAborted?.();
-  }
+  if (wait <= 0) return;
+  await new Promise((resolve, reject) => {
+    let timer = null;
+    const onAbort = () => {
+      if (timer !== null) clearTimeout(timer);
+      reject(clientGoneError());
+    };
+    if (signal && typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    timer = setTimeout(() => {
+      if (signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onAbort);
+      }
+      resolve();
+    }, wait);
+    timer.unref?.();
+  });
 }
 
 /**
@@ -259,18 +379,32 @@ export async function createConversation(acct, name, signal) {
   const uuid = randomUUID();
   const base = acct?.base || 'https://claude.ai';
   await paceUpstream(signal);
-  const r = await upstreamFetch(`${base}/api/organizations/${acct.org}/chat_conversations`, {
-    method: 'POST',
-    headers: webHeaders(acct),
-    body: JSON.stringify({ uuid, name: (name || 'proxy').slice(0, 60), is_temporary: true }),
-    signal,
-  });
-  const txt = await r.text();
+  const timeout = createHeaderTimeoutSignal(signal, 15_000);
+  let r, txt;
+  try {
+    r = await upstreamFetch(`${base}/api/organizations/${acct.org}/chat_conversations`, {
+      method: 'POST',
+      headers: webHeaders(acct),
+      body: JSON.stringify({ uuid, name: (name || 'proxy').slice(0, 60), is_temporary: true }),
+      signal: timeout.signal,
+    });
+    txt = await r.text();
+  } catch (e) {
+    try { r?.body?.cancel?.().catch?.(() => {}); } catch {}
+    if (!signal?.aborted && timeout.timedOut()) {
+      throw Object.assign(new Error('upstream network error: create_conversation timeout'), {
+        status: 0, kind: 'transient', retryable: true, socketReset: false,
+      });
+    }
+    throw e;
+  } finally {
+    timeout.clear();
+  }
   if (r.ok || r.status === 201) return uuid;
-  if (r.status !== 429 && isChallenge(txt)) {
+  if (r.status !== 429 && (String(getHeader(r.headers, 'cf-mitigated') || '').toLowerCase() === 'challenge' || isChallenge(txt))) {
     throw Object.assign(new Error('cloudflare_challenge'), { kind: 'challenge', retryable: true, status: 403 });
   }
-  throw upstreamError(`create_conversation ${r.status}: ${txt.slice(0, 300)}`, r.status, txt, r.headers.get('retry-after'));
+  throw upstreamError(`create_conversation ${r.status}: ${txt.slice(0, 300)}`, r.status, txt, getHeader(r.headers, 'retry-after'), r.headers);
 }
 
 /**
@@ -285,18 +419,49 @@ export async function callCompletion(acct, convId, body, signal) {
   const base = acct?.base || 'https://claude.ai';
   const url = `${base}/api/organizations/${acct.org}/chat_conversations/${convId}/completion`;
   await paceUpstream(signal);
-  const r = await upstreamFetch(url, {
-    method: 'POST',
-    headers: webHeaders(acct),
-    body: JSON.stringify(body),
-    signal,
-  });
+  const rawHeadersTimeout = Number(process.env.UPSTREAM_HEADERS_TIMEOUT_MS);
+  const headersTimeoutMs = Number.isFinite(rawHeadersTimeout) && rawHeadersTimeout > 0 ? rawHeadersTimeout : 180_000;
+  const hdrTimeout = createHeaderTimeoutSignal(signal, headersTimeoutMs);
+  let r;
+  try {
+    r = await upstreamFetch(url, {
+      method: 'POST',
+      headers: webHeaders(acct),
+      body: JSON.stringify(body),
+      signal: hdrTimeout.signal,
+    });
+  } catch (e) {
+    if (!signal?.aborted && hdrTimeout.timedOut()) {
+      throw Object.assign(new Error('upstream network error: completion header timeout'), {
+        status: 0, kind: 'transient', retryable: true, socketReset: false,
+      });
+    }
+    throw e;
+  } finally {
+    hdrTimeout.clear();
+  }
   if (!r.ok) {
-    const txt = await r.text();
-    if (r.status !== 429 && isChallenge(txt)) {
+    const errTimeout = createHeaderTimeoutSignal(signal, 15_000);
+    let txt = '';
+    try {
+      const textPromise = r.text();
+      textPromise.catch(() => {});
+      const abortPromise = errTimeout.signal.aborted
+        ? Promise.reject(new Error('error body timeout'))
+        : new Promise((_, reject) => {
+            errTimeout.signal.addEventListener('abort', () => reject(new Error('error body timeout')), { once: true });
+          });
+      txt = await Promise.race([textPromise, abortPromise]);
+    } catch {
+      try { r.body?.cancel?.().catch?.(() => {}); } catch {}
+      if (signal?.aborted) throw clientGoneError();
+    } finally {
+      errTimeout.clear();
+    }
+    if (r.status !== 429 && (String(getHeader(r.headers, 'cf-mitigated') || '').toLowerCase() === 'challenge' || isChallenge(txt))) {
       throw Object.assign(new Error('cloudflare_challenge'), { kind: 'challenge', retryable: true, status: 403 });
     }
-    throw upstreamError(`completion ${r.status}: ${txt.slice(0, 400)}`, r.status, txt, r.headers.get('retry-after'));
+    throw upstreamError(`completion ${r.status}: ${txt.slice(0, 400)}`, r.status, txt, getHeader(r.headers, 'retry-after'), r.headers);
   }
   return r.body;
 }

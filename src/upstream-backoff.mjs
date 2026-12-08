@@ -110,6 +110,7 @@ export class UpstreamBackoff {
 
   #drain() {
     clearTimeout(this.#wakeTimer);
+    this.#wakeTimer = null;
     if (!this.waiting) return;
     const now = Date.now();
     let nextWake = Infinity;
@@ -142,7 +143,9 @@ export class UpstreamBackoff {
         nextWake = Math.min(nextWake, entry.deadline);
       }
     }
-    if (this.waiting) this.#wakeTimer = setTimeout(() => this.#drain(), Math.max(1, nextWake - now));
+    if (this.waiting && Number.isFinite(nextWake)) {
+      this.#wakeTimer = setTimeout(() => this.#drain(), Math.min(2_147_483_647, Math.max(1, nextWake - now)));
+    }
   }
 
   admit(probe = null, now = Date.now()) {

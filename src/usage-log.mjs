@@ -399,17 +399,34 @@ export function createUsageLog(opts = {}) {
       append(m.role, createHash('sha256').update(text, 'utf16le').digest('hex'));
     }
     const cached = continuations.get(parentKey);
+    const parent = cached && Date.now() - cached.at <= ttl ? cached : null;
     continuations.delete(parentKey);
     const reply = createHash('sha256');
     let uuid, textBlock = false, valid = true, ended = false, normalStop = false;
+    let hasOutput = false, parentHandled = false, saved = false;
     return {
-      parent: cached && Date.now() - cached.at <= ttl ? cached : null,
+      parent,
       observe(ev) {
+        if (!ev) return;
+        if (ev.type === 'content_block_start') {
+          const b = ev.content_block;
+          if (b?.type === 'tool_use' || (b?.type === 'text' && b.text)) hasOutput = true;
+        } else if (ev.type === 'content_block_delta') {
+          const d = ev.delta;
+          if ((d?.type === 'text_delta' && d.text) ||
+              (d?.type === 'input_json_delta' && d.partial_json) ||
+              (d?.type === 'thinking_delta' && d.thinking) ||
+              (d?.type === 'thinking_summary_delta' && d.summary?.summary)) {
+            hasOutput = true;
+          }
+        } else if (ev.type === 'message_stop') {
+          hasOutput = true;
+        }
         if (!valid) return;
         if (ev.type === 'message_start') uuid = ev.message?.uuid;
         if (ev.type === 'content_block_start') {
           const b = ev.content_block;
-          if (textBlock || b.type !== 'text' || typeof (b.text ?? '') !== 'string') { valid = false; return; }
+          if (textBlock || b?.type !== 'text' || typeof (b.text ?? '') !== 'string') { valid = false; return; }
           textBlock = true;
           reply.update(b.text ?? '', 'utf16le');
         } else if (ev.type === 'content_block_delta') {
@@ -418,13 +435,38 @@ export function createUsageLog(opts = {}) {
         } else if (ev.type === 'message_delta' && ev.delta?.stop_reason) normalStop = ev.delta.stop_reason === 'end_turn';
         else if (ev.type === 'message_stop') ended = true;
       },
+      restore() {
+        if (parentHandled || hasOutput || !parent) return false;
+        parentHandled = true;
+        if (Date.now() - parent.at > ttl) return false;
+        if (!continuations.has(parentKey)) {
+          continuations.set(parentKey, parent);
+          if (continuations.size > 1024) continuations.delete(continuations.keys().next().value);
+          return true;
+        }
+        return false;
+      },
+      discard() {
+        parentHandled = true;
+      },
       save(convId) {
-        if (!valid || !textBlock || !normalStop || !ended || typeof uuid !== 'string' || !uuid) return;
+        parentHandled = true;
+        if (saved || !valid || !textBlock || !normalStop || !ended || typeof uuid !== 'string' || !uuid) return;
+        saved = true;
         append('assistant', reply.digest('hex'));
         const key = history.digest('hex');
         continuations.delete(key);
         continuations.set(key, { conv_id: convId, parent_uuid: uuid, at: Date.now() });
         if (continuations.size > 1024) continuations.delete(continuations.keys().next().value);
+      },
+      finish(ok, { convId, stale = false } = {}) {
+        if (ok) {
+          this.save(convId);
+        } else if (stale) {
+          this.discard();
+        } else {
+          this.restore();
+        }
       },
     };
   }

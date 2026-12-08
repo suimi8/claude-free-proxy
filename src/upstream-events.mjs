@@ -114,6 +114,11 @@ function stripToolPrefix(name) {
   }
   return candidate;
 }
+const lastSeg = (toolName) => {
+  const s = String(toolName || '');
+  const idx = s.lastIndexOf('__');
+  return (idx >= 0 ? s.slice(idx + 2) : s).toLowerCase();
+};
 function resolveToolName(name, declared) {
   if (typeof name === 'string' && declared.has(name)) return name;
   if (name == null || (typeof name === 'string' && !name.trim())) {
@@ -133,7 +138,6 @@ function resolveToolName(name, declared) {
   }
   // 唯一后缀容忍：模型常省略 MCP 命名空间前缀（report_install -> mcp__srv__report_install）。
   // 只有恰好命中一个已声明工具时才回填，避免把调用派给错误工具。
-  const lastSeg = (toolName) => toolName.toLowerCase().slice(toolName.lastIndexOf('__') + 2);
   const tail = [...declared.keys()].filter((toolName) => lastSeg(toolName) === normalized);
   if (tail.length === 1) {
     console.warn(`[tool-guard] 短名容忍: ${candidate} -> ${tail[0]}`);
@@ -157,10 +161,10 @@ const SANDBOX_TOOL_SUGGESTIONS = {
   str_replace_editor: ['Edit', 'Read', 'Write', 'edit_file', 'read_file', 'write_file', 'apply_patch', 'exec_command'],
   create_file: ['Write', 'write_file', 'write_to_file', 'Edit', 'apply_patch', 'exec_command', 'shell_command'],
   file_create: ['Write', 'write_file', 'write_to_file', 'Edit', 'apply_patch', 'exec_command', 'shell_command'],
-  view: ['Read', 'read_file', 'exec_command', 'shell_command', 'Glob', 'Grep'],
-  bash_tool: ['Bash', 'exec_command', 'shell_command', 'PowerShell', 'bash', 'shell', 'run_command'],
+  view: ['Read', 'read_file', 'exec_command', 'shell_command', 'pwsh', 'Glob', 'Grep'],
+  bash_tool: ['Bash', 'exec_command', 'shell_command', 'PowerShell', 'pwsh', 'bash', 'shell', 'run_command'],
   present_files: ['Write', 'Read', 'exec_command', 'shell_command'],
-  repl: ['Bash', 'exec_command', 'shell_command', 'PowerShell'],
+  repl: ['Bash', 'exec_command', 'shell_command', 'PowerShell', 'pwsh'],
 };
 
 const EDIT_TARGETS = ['Edit', 'edit_file', 'edit', 'replace_in_file', 'file_edit'];
@@ -356,7 +360,6 @@ function suggestTools(name, declared) {
     }
     return out;
   }
-  const lastSeg = (toolName) => toolName.toLowerCase().slice(toolName.lastIndexOf('__') + 2);
   const same = keys.filter((toolName) => lastSeg(toolName) === raw);
   const contains = keys.filter((toolName) => !same.includes(toolName) && toolName.toLowerCase().includes(raw));
   return [...same, ...contains].slice(0, 3);
@@ -550,11 +553,28 @@ async function readBy(reader, deadline, signal) {
   }
 }
 
+function parseFrame(lines, eventName = '') {
+  const data = lines.join('\n');
+  if (!data || data === '[DONE]') return null;
+  let ev;
+  try {
+    ev = JSON.parse(data);
+  } catch {
+    throw bad('invalid SSE JSON');
+  }
+  if (object(ev) && !ev.type && eventName) {
+    ev.type = eventName;
+  }
+  if (typeof ev?.type !== 'string') throw bad('event has no type');
+  return ev;
+}
+
 async function* frames(stream, clock, options = {}) {
   const reader = stream.getReader(),
     decoder = new TextDecoder('utf-8', { fatal: true });
   let pieces = [],
     lines = [],
+    currentEvent = '',
     size = 0,
     skipLF = false;
   try {
@@ -584,7 +604,56 @@ async function* frames(stream, clock, options = {}) {
         return;
       }
       if (r.done) {
-        if (size && !clock.ended) throw interrupted(clock, 'incomplete SSE frame', undefined, true);
+        if (clock.ended) return;
+        if (pieces.length > 0 || lines.length > 0) {
+          let eofLines = lines;
+          let canFlush = true;
+          if (pieces.length > 0) {
+            try {
+              const tailLine = decoder.decode(pieces.length === 1 ? pieces[0] : Buffer.concat(pieces));
+              if (tailLine.startsWith('data:')) {
+                eofLines = [...lines, tailLine.slice(tailLine[5] === ' ' ? 6 : 5)];
+              } else if (tailLine === 'data') {
+                eofLines = [...lines, ''];
+              } else {
+                canFlush = false;
+              }
+            } catch {
+              canFlush = false;
+            }
+          }
+          if (canFlush && eofLines.length > 0) {
+            const data = eofLines.join('\n');
+            if (data === '[DONE]') {
+              lines = [];
+              pieces = [];
+              currentEvent = '';
+              size = 0;
+              return;
+            }
+            let ev;
+            try {
+              ev = JSON.parse(data);
+            } catch {
+              ev = null;
+            }
+            if (object(ev) && !ev.type && currentEvent) {
+              ev.type = currentEvent;
+            }
+            if (ev && typeof ev.type === 'string') {
+              lines = [];
+              pieces = [];
+              currentEvent = '';
+              size = 0;
+              yield ev;
+              return;
+            }
+          }
+          throw interrupted(clock, 'incomplete SSE frame', undefined, true);
+        }
+        if (size > 0 && currentEvent) {
+          throw interrupted(clock, 'incomplete SSE frame', undefined, true);
+        }
         return;
       }
       const bytes = Buffer.from(r.value.buffer, r.value.byteOffset, r.value.byteLength);
@@ -609,19 +678,14 @@ async function* frames(stream, clock, options = {}) {
           pieces = [];
           if (line === 'data') lines.push('');
           else if (line.startsWith('data:')) lines.push(line.slice(line[5] === ' ' ? 6 : 5));
+          else if (line === 'event') currentEvent = '';
+          else if (line.startsWith('event:')) currentEvent = line.slice(line[6] === ' ' ? 7 : 6).trim();
         } else {
-          const data = lines.join('\n');
+          const ev = parseFrame(lines, currentEvent);
           lines = [];
+          currentEvent = '';
           size = 0;
-          if (!data || data === '[DONE]') continue;
-          let ev;
-          try {
-            ev = JSON.parse(data);
-          } catch {
-            throw bad('invalid SSE JSON');
-          }
-          if (typeof ev?.type !== 'string') throw bad('event has no type');
-          yield ev;
+          if (ev) yield ev;
         }
       }
       if (bytes.length > start) pieces.push(bytes.subarray(start));
@@ -675,15 +739,17 @@ function finishArgs(t) {
 export async function* validatedEvents(stream, tools = [], options = {}) {
   const configuredIdle = options.idleMs ?? process.env.SSE_IDLE_TIMEOUT_MS;
   const idleMs = duration(configuredIdle, 180_000, 1);
-  const thinkingIdleMs = duration(options.thinkingIdleMs ?? process.env.SSE_THINKING_IDLE_TIMEOUT_MS ?? configuredIdle, 600_000, 1);
+  const thinkingIdleMs = duration(options.thinkingIdleMs ?? process.env.SSE_THINKING_IDLE_TIMEOUT_MS ?? configuredIdle, 300_000, 1);
+  const defaultFirstEventMs = Math.min(idleMs, 120_000);
+  const firstEventMs = duration(options.firstEventMs ?? process.env.SSE_FIRST_EVENT_TIMEOUT_MS, defaultFirstEventMs, 1);
   const defaultSilentMs = Math.min(90_000, Math.max(idleMs, thinkingIdleMs));
   const silentMs = duration(options.silentMs ?? process.env.SSE_SILENT_TIMEOUT_MS, defaultSilentMs, 1);
-  const graceMs = duration(options.graceMs ?? process.env.TOOL_PING_GRACE_MS, 2000, 0);
+  const graceMs = duration(options.graceMs ?? process.env.TOOL_PING_GRACE_MS, 30_000, 0);
   const clock = {
     phase: 'initial',
-    timeoutMs: idleMs,
+    timeoutMs: firstEventMs,
     startedAt: Date.now(),
-    stallAt: Date.now() + idleMs,
+    stallAt: Date.now() + firstEventMs,
     silentMs,
     graceAt: null,
     lastByteAt: null,
@@ -850,9 +916,9 @@ export async function* validatedEvents(stream, tools = [], options = {}) {
         continue;
       }
       if (ev.type === 'ping') {
-        if (clock.phase === 'thinking') {
-          clock.stallAt = Math.max(clock.stallAt, Date.now() + Math.min(60_000, clock.timeoutMs));
-        } else if (clock.graceAt === null && Date.now() >= clock.stallAt) {
+        // ping 仅刷新 frames() 的 lastByteAt 以免触发 silentMs 误杀；
+        // thinking 阶段由 thinkingIdleMs（默认 5 分钟）封顶，绝不无限延长 clock.stallAt
+        if (clock.graceAt === null && Date.now() >= clock.stallAt) {
           throw stalled(clock);
         }
         if (graceMs && lastWasTool && !open.size) clock.graceAt ??= Date.now() + graceMs;

@@ -135,6 +135,7 @@ export async function collect(events, ctx, declaredNames) {
   const thoughtBlocks = new Map();
   const toolCalls = [];
   const slot = new Map();
+  const emptyObjTools = new Set();
   let stop = null, model = null, id = null, limit = null;
 
   for await (const ev of events) {
@@ -145,17 +146,30 @@ export async function collect(events, ctx, declaredNames) {
         break;
       case 'content_block_start': {
         const cb = ev.content_block || {};
-        if (cb.type === 'tool_use') {
+        if (cb.type === 'text' && cb.text) {
+          text += cb.text;
+        } else if (cb.type === 'thinking' && cb.thinking) {
+          const prev = thoughtBlocks.get(ev.index) || '';
+          thoughtBlocks.set(ev.index, prev + cb.thinking);
+        } else if (cb.type === 'tool_use') {
           const idx = slot.size;
           slot.set(ev.index, idx);
-          toolCalls.push({ id: cb.id, type: 'function', function: { name: cb.name, arguments: '' } });
+          const initialArgs = typeof cb.input === 'string'
+            ? cb.input
+            : (cb.input && typeof cb.input === 'object' && Object.keys(cb.input).length > 0
+              ? JSON.stringify(cb.input)
+              : '');
+          if (!initialArgs && cb.input && typeof cb.input === 'object') {
+            emptyObjTools.add(idx);
+          }
+          toolCalls.push({ id: cb.id, type: 'function', function: { name: cb.name, arguments: initialArgs } });
         }
         break;
       }
       case 'content_block_delta': {
         const d = ev.delta || {};
         if (d.type === 'text_delta') {
-          text += d.text;
+          text += d.text || '';
         } else if (d.type === 'thinking_summary_delta' || d.type === 'thinking_delta') {
           const s = d.type === 'thinking_delta' ? (d.thinking || '') : (d.summary?.summary || '');
           if (s) {
@@ -169,6 +183,13 @@ export async function collect(events, ctx, declaredNames) {
         }
         break;
       }
+      case 'content_block_stop': {
+        const idx = slot.get(ev.index);
+        if (idx !== undefined && emptyObjTools.has(idx) && toolCalls[idx] && !toolCalls[idx].function.arguments) {
+          toolCalls[idx].function.arguments = '{}';
+        }
+        break;
+      }
       case 'message_delta':
         if (ev.delta?.stop_reason) stop = ev.delta.stop_reason;
         break;
@@ -179,6 +200,12 @@ export async function collect(events, ctx, declaredNames) {
         throw new Error(ev.error?.message || 'upstream error');
       default:
         break;
+    }
+  }
+
+  for (const idx of emptyObjTools) {
+    if (toolCalls[idx] && !toolCalls[idx].function.arguments) {
+      toolCalls[idx].function.arguments = '{}';
     }
   }
 
@@ -196,6 +223,9 @@ export async function collect(events, ctx, declaredNames) {
         limit,
         reasoning: [...thoughtBlocks.values()].join('\n'),
       };
+    }
+    if (extracted.rejectedSandboxCalls?.length > 0) {
+      text = extracted.cleanText;
     }
   }
 
@@ -226,39 +256,52 @@ export function heartbeat(res, mode = 'openai', options = {}) {
   const intervalMs = options?.intervalMs || 8000; // 8s 周期，充分抢在 Cursor/Codex/代理的 15s/30s/300s 空闲断开前
 
   let lastSentAt = Date.now();
+  let writing = false;
+  let stopped = false;
   res._markSseActivity = () => { lastSentAt = Date.now(); };
 
   const ping = async (initial = false) => {
+    if (stopped || writing) return;
     if (!res?.destroyed && !res?.writableEnded) {
       if (!initial && Date.now() - lastSentAt < Math.max(10, intervalMs * 0.75)) {
         return; // 近期已有真实事件或文本块下发，无需重复刷心跳
       }
-      if (isAnthropic || isResponses) {
-        await safeWrite(res, ': keep-alive\n\nevent: ping\ndata: {"type": "ping"}\n\n');
-      } else {
-        // 先发送 SSE 标准注释保持中间网络通道
-        await safeWrite(res, ': keep-alive\n\n');
-        // 定时轮询保活阶段（非初次握手），追加下发合法的空增量事件包 (delta: {})
-        // 彻底解决 Cursor / Codex / 各种客户端在长时间思考时报 "idle timeout waiting for SSE"
-        if (!initial) {
-          const emptyChunk = JSON.stringify({
-            id: chatId,
-            object: 'chat.completion.chunk',
-            created,
-            model,
-            choices: [{ index: 0, delta: {} }],
-          });
-          await safeWrite(res, `data: ${emptyChunk}\n\n`);
+      writing = true;
+      try {
+        if (isResponses) {
+          await safeWrite(res, ': keep-alive\n\n');
+        } else if (isAnthropic) {
+          await safeWrite(res, ': keep-alive\n\nevent: ping\ndata: {"type": "ping"}\n\n');
+        } else {
+          // 先发送 SSE 标准注释保持中间网络通道
+          const ok = await safeWrite(res, ': keep-alive\n\n');
+          // 定时轮询保活阶段（非初次握手），追加下发合法的空增量事件包 (delta: {})
+          // 彻底解决 Cursor / Codex / 各种客户端在长时间思考时报 "idle timeout waiting for SSE"
+          if (ok && !initial) {
+            const emptyChunk = JSON.stringify({
+              id: chatId,
+              object: 'chat.completion.chunk',
+              created,
+              model,
+              choices: [{ index: 0, delta: {} }],
+            });
+            await safeWrite(res, `data: ${emptyChunk}\n\n`);
+          }
         }
+        lastSentAt = Date.now();
+      } finally {
+        writing = false;
       }
-      lastSentAt = Date.now();
     }
   };
 
   ping(true).catch(() => {});
   const timer = setInterval(() => { ping(false).catch(() => {}); }, intervalMs);
   timer.unref?.();
-  return () => clearInterval(timer);
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
 }
 
 /**
@@ -276,9 +319,14 @@ export async function streamToClient(res, run, model, chatId, includeUsage = fal
   const stopHeartbeat = heartbeat(res, 'openai', { chatId, model });
 
   let aborted = false;
-  const onClientDisconnect = () => {
-    aborted = true;
+  const closeUpstreamStream = () => {
+    try { run?.stream?.cancel?.().catch?.(() => {}); } catch {}
     try { run?.stream?.destroy?.(); } catch {}
+  };
+  const onClientDisconnect = () => {
+    if (res?.writableEnded || res?.writableFinished) return;
+    aborted = true;
+    closeUpstreamStream();
     try { run?.release?.(false, 'client disconnected'); } catch {}
   };
 
@@ -314,8 +362,48 @@ export async function streamToClient(res, run, model, chatId, includeUsage = fal
     pseudoToolMode = false;
   };
 
+  const appendText = async (piece) => {
+    if (!piece) return true;
+    const from = Math.max(ignoredTriggerUntil, accumulatedText.length - SAFE_WINDOW);
+    accumulatedText += piece;
+    if (pseudoToolMode) {
+      // 处于伪工具拦截状态，静默缓冲，不向客户端发 content
+      return true;
+    }
+    let toolIdx = -1;
+    let scanFrom = from;
+    while (scanFrom < accumulatedText.length) {
+      const rel = findToolCallTrigger(accumulatedText.slice(scanFrom));
+      if (rel === -1) break;
+      const absIdx = scanFrom + rel;
+      if (!isInsideCodeFence(accumulatedText, absIdx)) {
+        toolIdx = absIdx;
+        break;
+      }
+      ignoredTriggerUntil = Math.max(ignoredTriggerUntil, absIdx + 1);
+      scanFrom = absIdx + 1;
+    }
+    if (toolIdx !== -1) {
+      pseudoToolMode = true;
+      if (toolIdx > sentTextLength) {
+        const ok = await chunk({ content: accumulatedText.slice(sentTextLength, toolIdx) });
+        if (!ok) { aborted = true; return false; }
+        sentTextLength = toolIdx;
+      }
+    } else {
+      const safeLen = Math.max(0, accumulatedText.length - SAFE_WINDOW);
+      if (safeLen > sentTextLength) {
+        const ok = await chunk({ content: accumulatedText.slice(sentTextLength, safeLen) });
+        if (!ok) { aborted = true; return false; }
+        sentTextLength = safeLen;
+      }
+    }
+    return true;
+  };
+
   const flushFallbackToolsIfNeeded = async () => {
     if (aborted || !accumulatedText) return;
+    let outText = accumulatedText;
     if (pseudoToolMode || findToolCallTrigger(accumulatedText) !== -1) {
       const extracted = extractPseudoToolCalls(accumulatedText, declaredNames);
       if (extracted.toolCalls.length > 0) {
@@ -343,9 +431,12 @@ export async function streamToClient(res, run, model, chatId, includeUsage = fal
         resetTextSegment();
         return;
       }
+      if (extracted.rejectedSandboxCalls?.length > 0) {
+        outText = extracted.cleanText;
+      }
     }
-    if (accumulatedText.length > sentTextLength) {
-      await chunk({ content: accumulatedText.slice(sentTextLength) });
+    if (outText.length > sentTextLength) {
+      await chunk({ content: outText.slice(sentTextLength) });
     }
     resetTextSegment();
   };
@@ -356,6 +447,7 @@ export async function streamToClient(res, run, model, chatId, includeUsage = fal
         break;
       }
       if (ev.type === 'ping') {
+        res._markSseActivity?.();
         const ok = await safeWrite(res, ': keep-alive\n\n');
         if (!ok) { aborted = true; break; }
         continue;
@@ -365,58 +457,68 @@ export async function streamToClient(res, run, model, chatId, includeUsage = fal
         const ok = await chunk({ role: 'assistant', content: '' });
         if (!ok) { aborted = true; break; }
       }
-      if (ev.type === 'content_block_start' && cb.type === 'tool_use') {
-        await flushFallbackToolsIfNeeded();
-        if (aborted || res?.destroyed || res?.writableEnded) break;
-        slot.set(ev.index, { index: nextToolCallIndex++, id: cb.id, name: cb.name });
+      if (ev.type === 'content_block_start') {
+        if (cb.type === 'text' && cb.text) {
+          if (!(await appendText(cb.text))) break;
+        } else if (cb.type === 'thinking' && cb.thinking) {
+          const ok = await chunk({ reasoning_content: cb.thinking });
+          if (!ok) { aborted = true; break; }
+        } else if (cb.type === 'tool_use') {
+          await flushFallbackToolsIfNeeded();
+          if (aborted || res?.destroyed || res?.writableEnded) break;
+          const inlineArgs = typeof cb.input === 'string'
+            ? cb.input
+            : (cb.input && typeof cb.input === 'object' && Object.keys(cb.input).length > 0
+              ? JSON.stringify(cb.input)
+              : '');
+          const entry = { index: nextToolCallIndex++, id: cb.id, name: cb.name, started: false };
+          slot.set(ev.index, entry);
+          if (inlineArgs) {
+            entry.started = true;
+            const ok = await chunk({
+              tool_calls: [{
+                index: entry.index,
+                id: entry.id,
+                type: 'function',
+                function: { name: entry.name, arguments: inlineArgs },
+              }],
+            });
+            if (!ok) { aborted = true; break; }
+          }
+        }
       }
       if (ev.type === 'content_block_delta') {
         if (d.type === 'text_delta') {
-          const piece = d.text || '';
-          const from = Math.max(ignoredTriggerUntil, accumulatedText.length - SAFE_WINDOW);
-          accumulatedText += piece;
-          if (pseudoToolMode) {
-            // 处于伪工具拦截状态，静默缓冲，不向客户端发 content
-          } else {
-            let toolIdx = -1;
-            let scanFrom = from;
-            while (scanFrom < accumulatedText.length) {
-              const rel = findToolCallTrigger(accumulatedText.slice(scanFrom));
-              if (rel === -1) break;
-              const absIdx = scanFrom + rel;
-              if (!isInsideCodeFence(accumulatedText, absIdx)) {
-                toolIdx = absIdx;
-                break;
-              }
-              ignoredTriggerUntil = Math.max(ignoredTriggerUntil, absIdx + 1);
-              scanFrom = absIdx + 1;
-            }
-            if (toolIdx !== -1) {
-              pseudoToolMode = true;
-              if (toolIdx > sentTextLength) {
-                const ok = await chunk({ content: accumulatedText.slice(sentTextLength, toolIdx) });
-                if (!ok) { aborted = true; break; }
-                sentTextLength = toolIdx;
-              }
-            } else {
-              const safeLen = Math.max(0, accumulatedText.length - SAFE_WINDOW);
-              if (safeLen > sentTextLength) {
-                const ok = await chunk({ content: accumulatedText.slice(sentTextLength, safeLen) });
-                if (!ok) { aborted = true; break; }
-                sentTextLength = safeLen;
-              }
-            }
-          }
+          if (!(await appendText(d.text || ''))) break;
         } else if (d.type === 'input_json_delta') {
-          // One complete call per chunk: a reader never sees a name without its arguments.
           const s = slot.get(ev.index);
           if (s) {
-            const { index, id, name } = s;
-            const ok = await chunk({ tool_calls: [{ index, id, type: 'function', function: { name, arguments: d.partial_json } }] });
+            const partial = d.partial_json || '';
+            if (s.started && !partial) continue;
+            const tc = s.started
+              ? { index: s.index, function: { arguments: partial } }
+              : { index: s.index, id: s.id, type: 'function', function: { name: s.name, arguments: partial } };
+            s.started = true;
+            const ok = await chunk({ tool_calls: [tc] });
             if (!ok) { aborted = true; break; }
           }
         } else if (d.thinking || d.summary?.summary) {
           const ok = await chunk({ reasoning_content: d.thinking || d.summary.summary });
+          if (!ok) { aborted = true; break; }
+        }
+      }
+      if (ev.type === 'content_block_stop') {
+        const s = slot.get(ev.index);
+        if (s && !s.started) {
+          s.started = true;
+          const ok = await chunk({
+            tool_calls: [{
+              index: s.index,
+              id: s.id,
+              type: 'function',
+              function: { name: s.name, arguments: '{}' },
+            }],
+          });
           if (!ok) { aborted = true; break; }
         }
       }
@@ -427,10 +529,26 @@ export async function streamToClient(res, run, model, chatId, includeUsage = fal
     }
     if (!aborted && !res?.destroyed && !res?.writableEnded) {
       await flushFallbackToolsIfNeeded();
-      await chunk({}, (slot.size || finishedToolEmitted) ? 'tool_calls' : mapStopReason(stop));
-      if (includeUsage) await send([], chatUsage(ctx));
-      if (!res.destroyed && !res.writableEnded) {
-        res.end('data: [DONE]\n\n');
+      for (const s of slot.values()) {
+        if (aborted || res?.destroyed || res?.writableEnded) break;
+        if (!s.started) {
+          s.started = true;
+          await chunk({
+            tool_calls: [{
+              index: s.index,
+              id: s.id,
+              type: 'function',
+              function: { name: s.name, arguments: '{}' },
+            }],
+          });
+        }
+      }
+      if (!aborted && !res?.destroyed && !res?.writableEnded) {
+        await chunk({}, (slot.size || finishedToolEmitted) ? 'tool_calls' : mapStopReason(stop));
+        if (includeUsage) await send([], chatUsage(ctx));
+        if (!res.destroyed && !res.writableEnded) {
+          res.end('data: [DONE]\n\n');
+        }
       }
     }
   } finally {
@@ -438,7 +556,7 @@ export async function streamToClient(res, run, model, chatId, includeUsage = fal
     res?.removeListener?.('error', onClientDisconnect);
     stopHeartbeat?.();
     if (aborted) {
-      try { run?.stream?.destroy?.(); } catch {}
+      closeUpstreamStream();
       try { run?.release?.(false, 'client aborted'); } catch {}
     }
   }

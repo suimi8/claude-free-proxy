@@ -19,6 +19,8 @@ import {
   cfStormStatus,
   noteChallenge,
   noteUpstreamSuccess,
+  paceUpstream,
+  readTextWithTimeout,
   DEFAULT_BASE,
 } from './upstream.mjs';
 import { nodeFetch as fetch } from './node-fetch.mjs';
@@ -122,7 +124,14 @@ function cacheResult(fp, result) {
   return result;
 }
 
-async function runProbe(secret, fp, { base, ua, org, proxy, timezone }) {
+function isCfMitigated(headers) {
+  return String(headers?.get?.('cf-mitigated') || '').toLowerCase() === 'challenge';
+}
+
+async function runProbe(secret, fp, { base, ua, org, proxy, timezone, signal }) {
+  if (signal?.aborted) {
+    return { error: 'aborted', windows: [], signIn: 'kept' };
+  }
   if (cfStormStatus().active) {
     return { error: 'cloudflare challenge storm backoff active', windows: [], signIn: 'kept' };
   }
@@ -133,24 +142,26 @@ async function runProbe(secret, fp, { base, ua, org, proxy, timezone }) {
 
   try {
     // Step 1: 发现 org（若已提供 metadata.org 则内部自动跳过）
-    await ensureOrg(acct, AbortSignal.timeout(12000));
+    await ensureOrg(acct, signal);
 
     // Step 2: 创建临时会话
+    await paceUpstream(signal);
     const convUuid = randomUUID();
     const cr = await fetch(`${effectiveBase}/api/organizations/${acct.org}/chat_conversations`, {
       method: 'POST',
       headers: { ...H, 'content-type': 'application/json' },
       body: JSON.stringify({ uuid: convUuid, name: '', is_temporary: true }),
       proxy: acct.proxy,
-      signal: AbortSignal.timeout(15000),
+      timeoutMs: 15_000,
+      signal,
     });
-    const probeText = await cr.text();
-    if (isChallenge(probeText)) {
+    const probeText = await readTextWithTimeout(cr, 15_000, signal);
+    if (isCfMitigated(cr.headers) || isChallenge(probeText)) {
       try { noteChallenge(fp); } catch {}
       return cacheResult(fp, { error: 'cloudflare challenge', windows: [], signIn: 'kept' });
     }
     if (!cr.ok) {
-      const cls = classify(cr.status, probeText);
+      const cls = classify(cr.status, probeText, cr.headers);
       if (cls.kind === 'session_invalid') {
         return cacheResult(fp, { error: `create_conversation ${cr.status}: ${probeText.slice(0, 160)}`, windows: [], signIn: 'expired' });
       }
@@ -170,6 +181,7 @@ async function runProbe(secret, fp, { base, ua, org, proxy, timezone }) {
     }
 
     // Step 3: 最小 completion 探测读取 message_limit
+    await paceUpstream(signal);
     const rr = await fetch(`${effectiveBase}/api/organizations/${acct.org}/chat_conversations/${convId}/completion`, {
       method: 'POST',
       headers: { ...H, 'content-type': 'application/json' },
@@ -182,11 +194,12 @@ async function runProbe(secret, fp, { base, ua, org, proxy, timezone }) {
         attachments: [], files: [], rendering_mode: 'messages', tools: [],
       }),
       proxy: acct.proxy,
-      signal: AbortSignal.timeout(30000),
+      timeoutMs: 30_000,
+      signal,
     });
     if (!rr.ok) {
-      const t = await rr.text();
-      const cls = classify(rr.status, t);
+      const t = await readTextWithTimeout(rr, 15_000, signal);
+      const cls = classify(rr.status, t, rr.headers);
       if (cls.kind === 'challenge') {
         try { noteChallenge(fp); } catch {}
         return cacheResult(fp, { error: 'cloudflare challenge', windows: [], signIn: 'kept' });
@@ -197,7 +210,11 @@ async function runProbe(secret, fp, { base, ua, org, proxy, timezone }) {
       return cacheResult(fp, { error: `completion ${rr.status}: ${t.slice(0, 160)}`, windows: [], signIn: 'kept' });
     }
 
-    const txt = await rr.text();
+    const txt = await readTextWithTimeout(rr, 30_000, signal);
+    if (isCfMitigated(rr.headers)) {
+      try { noteChallenge(fp); } catch {}
+      return cacheResult(fp, { error: 'cloudflare challenge', windows: [], signIn: 'kept' });
+    }
     let limit = null, upError = null, sawSse = false;
     for (const line of txt.split(/\r?\n/)) {
       if (!line.startsWith('data:')) continue;
@@ -220,12 +237,17 @@ async function runProbe(secret, fp, { base, ua, org, proxy, timezone }) {
     }
 
     if (upError) {
-      if (
-        upError.error_code === 'account_session_invalid' ||
-        Number(upError.status) === 401 ||
-        Number(upError.status) === 403
-      ) {
-        return cacheResult(fp, { error: String(upError.message || 'unauthorized').slice(0, 160), windows: [], signIn: 'expired' });
+      const upStatus = Number.isFinite(Number(upError.status))
+        ? Number(upError.status)
+        : (upError.error_code === 'account_session_invalid' ? 403 : 0);
+      const upText = typeof upError === 'string' ? upError : JSON.stringify(upError);
+      const upCls = classify(upStatus, upText);
+      if (upCls.kind === 'session_invalid') {
+        return cacheResult(fp, { error: String(upError.message || 'account_session_invalid').slice(0, 160), windows: [], signIn: 'expired' });
+      }
+      if (upCls.kind === 'challenge') {
+        try { noteChallenge(fp); } catch {}
+        return cacheResult(fp, { error: 'cloudflare challenge', windows: [], signIn: 'kept' });
       }
       if (!limit) {
         return cacheResult(fp, { error: String(upError.message || 'upstream error').slice(0, 160), windows: [], signIn: 'kept' });
@@ -242,6 +264,12 @@ async function runProbe(secret, fp, { base, ua, org, proxy, timezone }) {
     };
     return cacheResult(fp, result);
   } catch (e) {
+    if (signal?.aborted || e?.kind === 'client_gone' || e?.name === 'AbortError') {
+      return { error: String(e?.message || 'aborted').slice(0, 200), windows: [], signIn: 'kept' };
+    }
+    if (e?.kind === 'cf_storm') {
+      return { error: 'cloudflare challenge storm backoff active', windows: [], signIn: 'kept' };
+    }
     if (e?.kind === 'session_invalid') {
       return cacheResult(fp, { error: String(e?.message || e).slice(0, 200), windows: [], signIn: 'expired' });
     }
@@ -257,7 +285,10 @@ async function runProbe(secret, fp, { base, ua, org, proxy, timezone }) {
  * 探测一次额度（带缓存、in-flight 去重与并发间隔闸门）。失败返回 { error, windows: [] }，绝不抛给 magpie。
  */
 export async function probeUsage(secret, options = {}) {
-  const { base, ua, org, proxy, timezone, force } = options;
+  const { base, ua, org, proxy, timezone, force, signal } = options;
+  if (signal?.aborted) {
+    return { error: 'aborted', windows: [], signIn: 'kept' };
+  }
   const fp = keyFingerprint(extractSessionKey(secret));
 
   if (force !== true) {
@@ -276,7 +307,7 @@ export async function probeUsage(secret, options = {}) {
 
   if (force !== true && inFlight.has(fp)) return inFlight.get(fp);
 
-  const p = withProbeGate(() => runProbe(secret, fp, { base, ua, org, proxy, timezone }))
+  const p = withProbeGate(() => runProbe(secret, fp, { base, ua, org, proxy, timezone, signal }))
     .finally(() => {
       if (inFlight.get(fp) === p) inFlight.delete(fp);
     });

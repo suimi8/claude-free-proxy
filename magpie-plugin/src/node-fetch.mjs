@@ -16,24 +16,81 @@ import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
 import zlib from 'node:zlib';
-import { Readable } from 'node:stream';
 import { execFileSync } from 'node:child_process';
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const SYS_PROXY_TTL_MS = 5_000;
 const MAX_TUNNEL_HEADER_BYTES = 64 * 1024;
+const TCP_KEEPALIVE_DELAY_MS = 5_000;
+const IDLE_FREE_SOCKET_MS = 4_000;
 
-// keepAliveMsecs < 5000ms Cloudflare edge idle timeout
-const directHttpAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 4000, maxSockets: 64 });
-const directHttpsAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 4000, maxSockets: 64 });
+const freeSocketIdle = new WeakMap();
+
+function clearFreeSocketIdle(sock) {
+  const rec = freeSocketIdle.get(sock);
+  if (!rec) return;
+  clearTimeout(rec.timer);
+  sock.removeListener?.('close', rec.onClose);
+  freeSocketIdle.delete(sock);
+}
+
+function isSocketInFreePool(agent, sock) {
+  const map = agent?.freeSockets;
+  if (!map || typeof map !== 'object') return false;
+  for (const list of Object.values(map)) {
+    if (Array.isArray(list) && list.includes(sock)) return true;
+  }
+  return false;
+}
+
+function installAgentHygiene(agent) {
+  agent.on?.('free', (sock) => {
+    if (!sock || sock.destroyed || !isSocketInFreePool(agent, sock)) return;
+    clearFreeSocketIdle(sock);
+    const onClose = () => clearFreeSocketIdle(sock);
+    const timer = setTimeout(() => {
+      clearFreeSocketIdle(sock);
+      if (!sock.destroyed && isSocketInFreePool(agent, sock)) {
+        try { sock.destroy(); } catch {}
+      }
+    }, IDLE_FREE_SOCKET_MS);
+    timer.unref?.();
+    sock.once?.('close', onClose);
+    freeSocketIdle.set(sock, { timer, onClose });
+  });
+  return agent;
+}
+
+// 空闲连接 4s 回收（低于 Cloudflare 边缘约 5s 空闲断开阈值），TCP keep-alive 初始探测延迟 5s
+const directHttpAgent = installAgentHygiene(new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: TCP_KEEPALIVE_DELAY_MS,
+  maxSockets: 64,
+  maxFreeSockets: 16,
+}));
+const directHttpsAgent = installAgentHygiene(new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: TCP_KEEPALIVE_DELAY_MS,
+  maxSockets: 64,
+  maxFreeSockets: 16,
+}));
 
 let _sysProxyCache = { at: 0, data: null };
 
 function tuneSocket(sock) {
   try {
-    sock?.setKeepAlive?.(true, 15_000);
+    clearFreeSocketIdle(sock);
+    sock?.setKeepAlive?.(true, TCP_KEEPALIVE_DELAY_MS);
     sock?.setNoDelay?.(true);
   } catch {}
+}
+
+function createAbortError(signal) {
+  const reason = signal?.reason;
+  const msg = reason instanceof Error && reason.message
+    ? reason.message
+    : (typeof reason === 'string' && reason ? reason : 'aborted');
+  return Object.assign(new Error(msg), { name: 'AbortError' });
 }
 
 function formatProxyHost(host) {
@@ -598,7 +655,7 @@ async function connectSocks5Tunnel(proxyParsed, targetUrl, abortState) {
   }
 }
 
-function buildDecodedStream(res, responseHeaders, method, status) {
+function buildDecodedStream(res, responseHeaders, method, status, { signal, activeReq, trackedSockets } = {}) {
   if (method === 'HEAD' || status === 204 || status === 304) {
     res.resume();
     return null;
@@ -609,18 +666,162 @@ function buildDecodedStream(res, responseHeaders, method, status) {
   else if (ce === 'deflate') decoder = zlib.createInflate();
   else if (ce === 'br') decoder = zlib.createBrotliDecompress();
 
-  if (!decoder) return Readable.toWeb(res);
+  const swallowError = () => {};
+  res.on('error', swallowError);
 
-  responseHeaders.delete('content-encoding');
-  responseHeaders.delete('content-length');
-  res.on('error', (err) => {
-    if (!decoder.destroyed) decoder.destroy(err);
+  const source = decoder || res;
+  if (decoder) {
+    decoder.on('error', swallowError);
+    responseHeaders.delete('content-encoding');
+    responseHeaders.delete('content-length');
+    res.on('error', (err) => {
+      if (!decoder.destroyed) decoder.destroy(err);
+    });
+    decoder.once('close', () => {
+      if (!res.destroyed) res.destroy();
+    });
+    res.pipe(decoder);
+  }
+
+  let closed = false;
+  let startedFlow = false;
+  let ctrl = null;
+  let onBodyAbort = null;
+
+  const cleanup = () => {
+    source.removeListener('data', onData);
+    source.removeListener('end', onEnd);
+    source.removeListener('error', onError);
+    source.removeListener('close', onClose);
+    res.removeListener('close', onResClose);
+    if (signal && onBodyAbort) {
+      signal.removeEventListener?.('abort', onBodyAbort);
+      onBodyAbort = null;
+    }
+  };
+
+  const destroyUnderlying = (err, fromCancel = false) => {
+    if (decoder && !decoder.destroyed) {
+      try { decoder.destroy(err); } catch {}
+    }
+    if (!res.destroyed) {
+      if (fromCancel && res.complete) {
+        try { res.resume(); } catch {}
+      } else {
+        try { res.destroy(err); } catch {}
+      }
+    }
+    const shouldTearDownConn = !fromCancel || !res.complete;
+    if (shouldTearDownConn && activeReq && !activeReq.destroyed) {
+      try { activeReq.destroy(err); } catch {}
+    }
+    if (shouldTearDownConn && trackedSockets) {
+      for (const s of trackedSockets) {
+        if (!s.destroyed) {
+          try { s.destroy(err); } catch {}
+        }
+      }
+    }
+  };
+
+  const failStream = (err) => {
+    if (closed) return;
+    closed = true;
+    cleanup();
+    try { ctrl?.error(err); } catch {}
+  };
+
+  const closeStream = () => {
+    if (closed) return;
+    closed = true;
+    cleanup();
+    try { ctrl?.close(); } catch {}
+  };
+
+  const onData = (chunk) => {
+    if (closed || !ctrl) return;
+    try {
+      const view = Buffer.isBuffer(chunk)
+        ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+        : (chunk instanceof Uint8Array ? chunk : Buffer.from(chunk));
+      ctrl.enqueue(view);
+      if (ctrl.desiredSize !== null && ctrl.desiredSize <= 0) {
+        source.pause();
+      }
+    } catch (e) {
+      failStream(e);
+      destroyUnderlying(e);
+    }
+  };
+
+  const onEnd = () => {
+    closeStream();
+  };
+
+  const onError = (err) => {
+    failStream(err);
+  };
+
+  const onClose = () => {
+    if (closed) return;
+    if (source.readableEnded) {
+      closeStream();
+    } else {
+      failStream(Object.assign(new Error('stream closed prematurely'), { code: 'ECONNRESET' }));
+    }
+  };
+
+  const onResClose = () => {
+    if (closed) return;
+    if (!res.complete && !res.readableEnded) {
+      const err = Object.assign(new Error('stream closed prematurely'), { code: 'ECONNRESET' });
+      if (decoder && !decoder.destroyed) {
+        try { decoder.destroy(err); } catch {}
+      }
+      failStream(err);
+    }
+  };
+
+  onBodyAbort = () => {
+    const abortErr = createAbortError(signal);
+    failStream(abortErr);
+    destroyUnderlying(abortErr);
+  };
+
+  return new ReadableStream({
+    start(controller) {
+      ctrl = controller;
+      if (signal?.aborted) {
+        onBodyAbort();
+        return;
+      }
+      if (source.readableEnded) {
+        closeStream();
+        return;
+      }
+      source.once('end', onEnd);
+      source.on('error', onError);
+      source.once('close', onClose);
+      res.once('close', onResClose);
+      if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', onBodyAbort, { once: true });
+      }
+    },
+    pull() {
+      if (closed) return;
+      if (!startedFlow) {
+        startedFlow = true;
+        source.on('data', onData);
+      } else {
+        source.resume();
+      }
+    },
+    cancel() {
+      closed = true;
+      cleanup();
+      destroyUnderlying(undefined, true);
+    },
   });
-  decoder.once('close', () => {
-    if (!res.destroyed) res.destroy();
-  });
-  res.pipe(decoder);
-  return Readable.toWeb(decoder);
 }
 
 function requestOnce(url, options = {}) {
@@ -706,7 +907,7 @@ function requestOnce(url, options = {}) {
     };
 
     const onSignalAbort = () => {
-      failAll(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+      failAll(createAbortError(options.signal));
     };
 
     if (options.signal) {
@@ -794,17 +995,27 @@ function requestOnce(url, options = {}) {
       if (abortState.aborted || settled) return;
 
       activeReq = lib.request(reqOpts, (res) => {
-        // 响应头到达立即清除超时定时器，避免长 SSE 流被误杀
+        // 响应头到达立即清除头超时定时器，避免长 SSE 流被误杀；
+        // 但将 options.signal 交接给响应体流，确保响应体卡死时仍可中止并释放连接
         clearHeaderTimer();
         cleanupSignal();
-        if (settled) {
+        if (settled || abortState.aborted) {
           res.resume();
+          return;
+        }
+        if (options.signal?.aborted) {
+          res.destroy();
+          failAll(createAbortError(options.signal));
           return;
         }
         settled = true;
         const responseHeaders = new Headers(cloneHeadersCI(res.headers));
         const status = res.statusCode || 502;
-        const webStream = buildDecodedStream(res, responseHeaders, method, status);
+        const webStream = buildDecodedStream(res, responseHeaders, method, status, {
+          signal: options.signal,
+          activeReq,
+          trackedSockets,
+        });
         resolve(new Response(webStream, { status, headers: responseHeaders }));
       });
       activeReq.on('socket', (s) => tuneSocket(s));
@@ -845,7 +1056,10 @@ export async function nodeFetch(input, init = {}) {
     if (redirect === 'manual' || ![301, 302, 303, 307, 308].includes(res.status)) return res;
     const loc = res.headers.get('location');
     if (!loc) return res;
-    try { await res.arrayBuffer(); } catch { /* drain */ }
+    try { await res.body?.cancel?.(); } catch { /* drain */ }
+    if (init.signal?.aborted) {
+      throw createAbortError(init.signal);
+    }
 
     const prevUrl = new URL(url);
     const nextUrl = new URL(loc, url);

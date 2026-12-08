@@ -15,32 +15,45 @@ function formatInline(str) {
   if (!str) return '';
   // Release Notes 来自外部仓库，先整体转义，再做有限的 markdown 内联替换。
   // 这样 <script>、onerror、属性值里的引号都无法逃逸成可执行 HTML。
-  str = escapeHtml(str);
-  // 识别行内代码 `code`（文本已转义，不再重复转义）
-  str = str.replace(/`([^`]+)`/g, (_, code) => `<code class="release-inline-code">${code}</code>`);
-  // 粗体 **text**
-  str = str.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  // 斜体 *text*
-  str = str.replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, '<em>$1</em>');
-  // 链接 [text](url)：只接受 http(s)，URL 经 new URL 解析后再转义进属性
+  str = escapeHtml(str).replace(/\u0000/g, '');
+  const tokens = [];
+  const stash = html => {
+    const idx = tokens.length;
+    tokens.push(html);
+    return `\u0000TOK${idx}\u0000`;
+  };
+  // 1. 先提取并保护行内代码 `code`，防止内部的 * / _ / 链接被二次解析
+  str = str.replace(/`([^`]+)`/g, (_, code) => stash(`<code class="release-inline-code">${code}</code>`));
+  // 2. 在粗体/斜体之前先解析并保护链接 [text](url)，避免 URL 中的 * 或 _ 被破坏
   str = str.replace(/\[([^\]]+)\]\((https?:\/\/[^\s\)]+)\)/g, (_, text, url) => {
     let parsed;
     try { parsed = new URL(url.replace(/&amp;/g, '&')); } catch { return text; }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return text;
-    return `<a href="${escapeHtml(parsed.href)}" target="_blank" rel="noopener noreferrer">${text} ↗</a>`;
+    let label = text
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, '<em>$1</em>');
+    return stash(`<a href="${escapeHtml(parsed.href)}" target="_blank" rel="noopener noreferrer">${label} ↗</a>`);
   });
+  // 3. 粗体 **text** 与斜体 *text*
+  str = str.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  str = str.replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, '<em>$1</em>');
+  // 4. 还原所有占位符（循环还原以支持链接文本中嵌套行内代码）
+  let guard = 0;
+  while (str.includes('\u0000TOK') && guard++ < 8) {
+    str = str.replace(/\u0000TOK(\d+)\u0000/g, (_, idx) => tokens[+idx] ?? '');
+  }
   return str;
 }
 
 function renderReleaseMarkdown(md) {
   if (!md || typeof md !== 'string') return '';
   const codeBlocks = [];
-  let processed = md.replace(/```([a-zA-Z0-9_\-\+]*)\r?\n([\s\S]*?)```/g, (match, lang, code) => {
+  let processed = md.replace(/\u0000/g, '').replace(/```([a-zA-Z0-9_\-\+]*)\r?\n([\s\S]*?)```/g, (match, lang, code) => {
     const idx = codeBlocks.length;
     const cleanLang = (lang || 'code').trim().toLowerCase();
     const cleanCode = code.trimEnd();
     codeBlocks.push({ lang: cleanLang, code: cleanCode });
-    return `<!--CODE_BLOCK_${idx}-->`;
+    return `\n\u0000CODE_BLOCK_${idx}\u0000\n`;
   });
 
   const lines = processed.split(/\r?\n/);
@@ -57,7 +70,7 @@ function renderReleaseMarkdown(md) {
     const line = lines[i];
     const trimmed = line.trim();
 
-    if (/^<!--CODE_BLOCK_\d+-->$/.test(trimmed)) {
+    if (/^\u0000CODE_BLOCK_\d+\u0000$/.test(trimmed)) {
       closeLists();
       out.push(trimmed);
       continue;
@@ -117,7 +130,7 @@ function renderReleaseMarkdown(md) {
 
   let html = out.join('\n');
 
-  html = html.replace(/<!--CODE_BLOCK_(\d+)-->/g, (_, idx) => {
+  html = html.replace(/\u0000CODE_BLOCK_(\d+)\u0000/g, (_, idx) => {
     const item = codeBlocks[+idx];
     if (!item) return '';
     const safeCode = escapeHtml(item.code);
@@ -133,21 +146,51 @@ function renderReleaseMarkdown(md) {
   return html;
 }
 
+async function copyTextFallback(text) {
+  const str = String(text || '');
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(str);
+      return true;
+    } catch { /* 非 HTTPS 或权限受限时降级 execCommand */ }
+  }
+  const ta = document.createElement('textarea');
+  ta.value = str;
+  ta.setAttribute('readonly', '');
+  ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0';
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch { ok = false; }
+  ta.remove();
+  return ok;
+}
+
 window.copyReleaseCode = function(btn) {
   const box = btn.closest('.release-code-box');
   const code = box?.querySelector('pre code');
   if (!code) return;
-  const text = code.innerText || code.textContent;
-  navigator.clipboard.writeText(text).then(() => {
-    const orig = btn.innerHTML;
-    btn.innerHTML = '✅ 已复制';
-    btn.classList.add('copied');
-    setTimeout(() => {
+  const text = code.innerText || code.textContent || '';
+  if (!btn.dataset.origLabel) btn.dataset.origLabel = btn.innerHTML;
+  const orig = btn.dataset.origLabel;
+  if (btn._copyTimer) {
+    clearTimeout(btn._copyTimer);
+    btn._copyTimer = null;
+  }
+  copyTextFallback(text).then(ok => {
+    if (ok) {
+      btn.innerHTML = '✅ 已复制';
+      btn.classList.add('copied');
+    } else {
+      btn.innerHTML = '复制失败';
+      btn.classList.remove('copied');
+    }
+    btn._copyTimer = setTimeout(() => {
       btn.innerHTML = orig;
       btn.classList.remove('copied');
+      btn._copyTimer = null;
     }, 2000);
-  }).catch(() => {
-    btn.innerHTML = '复制失败';
   });
 };
 
@@ -257,6 +300,26 @@ function mount(bar) {
   function hasAdminKey() {
     try { return !!sessionStorage.getItem('gateway_admin'); } catch { return false; }
   }
+  function handleAuthExpired(status, msg) {
+    try { sessionStorage.removeItem('gateway_admin'); } catch {}
+    const errMsg = msg || (status === 403
+      ? '权限不足：请使用管理 Key (Admin) 登录后再检查或安装更新'
+      : '管理认证已失效，请重新输入管理 Key');
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('gateway:auth-required', { detail: { status, message: errMsg } }));
+    }
+    const mask = document.querySelector('#maskKey');
+    if (mask && !mask.classList.contains('on')) {
+      const hint = document.getElementById('keyHint');
+      if (hint) {
+        hint.innerHTML = `<span style="color:#dc2626;font-weight:600">${escapeHtml(errMsg)}</span>`;
+      }
+      mask.classList.add('on');
+      const inp = document.getElementById('fApi');
+      if (inp) inp.focus();
+    }
+    return errMsg;
+  }
   async function api(path, opts = {}) {
     let key = '';
     try { key = sessionStorage.getItem('gateway_admin') || ''; } catch {}
@@ -264,7 +327,16 @@ function mount(bar) {
     const r = await fetch(path, { ...opts, headers: { ...(opts.headers || {}), authorization: 'Bearer ' + key } });
     let body = null;
     try { body = await r.json(); } catch {}
-    if (!r.ok) throw new Error(body?.error?.message || ('HTTP ' + r.status));
+    if (r.status === 401 || r.status === 403) {
+      throw new Error(handleAuthExpired(r.status, body?.error?.message || body?.message));
+    }
+    if (!r.ok) {
+      let msg = body?.error?.message || body?.message || ('HTTP ' + r.status);
+      if (body?.error?.hint && !msg.includes(body.error.hint)) msg += '（' + body.error.hint + '）';
+      const ra = r.headers?.get?.('retry-after');
+      if (ra && !msg.includes(ra)) msg += `（请 ${ra}s 后重试）`;
+      throw new Error(msg);
+    }
     return body;
   }
   async function command(name) {

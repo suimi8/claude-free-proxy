@@ -41,7 +41,7 @@ export { isLoopbackReq, getReqIp, validateHost, safeCompareKey, isLoopbackIp, is
 export { decodeHtmlEntities, searchDuckDuckGo, fetchWebContent } from './external-tools.mjs';
 export { newRespId, newItemId, rememberResponse, getResponse, RESP_STORE, responsesInputToMessages, responsesToChat, responsesUsage, responseStatus, respShell, sendResponsesResult, normalizeTool } from './responses-api.mjs';
 export { mapStopReason, newChatId, chatUsage, resolveFinish, ant2oaiText, collect, heartbeat, streamToClient } from './chat-protocol.mjs';
-export { webHeaders, isChallenge, parseResetsAt, parseLimitReason, classify, noteChallenge, cfStormActive, clientGoneError, isSocketResetError, upstreamError, upstreamFetch, createConversation, callCompletion, clearChallengeEvents, ClaudeWebClient } from './claude-web-client.mjs';
+export { webHeaders, isChallenge, parseResetsAt, parseLimitReason, parseRateLimitReset, classify, noteChallenge, cfStormActive, clientGoneError, isSocketResetError, upstreamError, upstreamFetch, createConversation, callCompletion, clearChallengeEvents, ClaudeWebClient } from './claude-web-client.mjs';
 export { COMPLETION_APIS, MESSAGES_POST_ALIASES, INFERENCE_ROUTES, handleInference, handleAdmin, handleLogs, handleTools, handleStatic, dispatchRequest, maskAccount, parseImportLines, json, readBody, ServerContext, createServerContext } from './gateway-routes.mjs';
 export {
   CompletionEngine,
@@ -202,6 +202,10 @@ export const server = http.createServer((req, res) => {
     res.end(JSON.stringify({ error: { type: 'request_error', message: status < 500 ? e.message : 'Request failed' } }));
   }).finally(() => { handled = true; if (delivered) release(); });
 });
+server.requestTimeout = 0;
+server.timeout = 0;
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
 
 setInterval(() => { UP = loadUpstream(); }, 5000).unref();
 setInterval(() => {

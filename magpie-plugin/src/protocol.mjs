@@ -7,6 +7,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { hasImgBlocks } from './upstream.mjs';
+import { computeTurnDistances } from './hosted/context-optimizer.mjs';
 
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
@@ -50,6 +51,34 @@ export function textOf(content) {
       if (typeof c === 'string') return c;
       if (!c || typeof c !== 'object') return '';
       if (typeof c.type === 'string' && c.type.includes('image')) return '[image]';
+      if (c.type === 'document') {
+        if (c.source?.type === 'text' && typeof c.source.data === 'string' && c.source.data) {
+          return c.title ? `[document: ${c.title}]\n${c.source.data}` : `[document]\n${c.source.data}`;
+        }
+        const label = c.title || c.filename || c.source?.media_type || '';
+        return label ? `[document: ${label}]` : '[document]';
+      }
+      if (c.type === 'input_file') {
+        const label = c.filename || c.file_id || '';
+        return label ? `[file: ${label}]` : '[file]';
+      }
+      if (c.type === 'thinking') {
+        const raw = typeof c.thinking === 'string' ? c.thinking.trim() : (typeof c.text === 'string' ? c.text.trim() : '');
+        if (!raw) return '[thinking]';
+        const summary = raw.replace(/\s+/g, ' ');
+        return summary.length > 200 ? `[thinking: ${summary.slice(0, 199)}…]` : `[thinking: ${summary}]`;
+      }
+      if (c.type === 'redacted_thinking') return '[redacted_thinking]';
+      if (c.type === 'tool_use') {
+        let argsStr = '';
+        if (c.input && typeof c.input === 'object') {
+          try {
+            const s = JSON.stringify(c.input);
+            if (s && s !== '{}') argsStr = s.length > 300 ? ` ${s.slice(0, 299)}…` : ` ${s}`;
+          } catch {}
+        }
+        return `[tool_use: ${c.name || 'unknown'}${c.id ? ` id=${c.id}` : ''}${argsStr}]`;
+      }
       if (typeof c.text === 'string') return c.text;
       if (typeof c.content === 'string') return c.content;
       if (Array.isArray(c.content)) return textOf(c.content);
@@ -93,18 +122,8 @@ export function renderPrompt(body, opts = {}) {
   const pruneEnabled = opts.pruneEnabled !== false && process.env.PRUNE_CONTEXT !== 'off';
   const pruneMaxChars = opts.pruneMaxChars ?? PRUNE_MAX_TOOL_CHARS;
   const pruneKeepRecent = opts.pruneKeepRecent ?? PRUNE_KEEP_RECENT_TOOLS;
-
-  const toolIndices = [];
-  for (let idx = 0; idx < msgs.length; idx++) {
-    const role = msgs[idx]?.role;
-    if (role === 'tool' || role === 'function') toolIndices.push(idx);
-  }
-
-  const recentToolThresholdIdx = pruneKeepRecent <= 0
-    ? Infinity
-    : (toolIndices.length > pruneKeepRecent
-      ? toolIndices[toolIndices.length - pruneKeepRecent]
-      : -1);
+  const keepRecentTurns = Number.isFinite(+pruneKeepRecent) ? Math.max(0, Math.floor(+pruneKeepRecent)) : PRUNE_KEEP_RECENT_TOOLS;
+  const turnDistances = pruneEnabled ? computeTurnDistances(msgs) : null;
 
   let prunedCount = 0;
   let savedChars = 0;
@@ -120,13 +139,24 @@ export function renderPrompt(body, opts = {}) {
       parts.push(`[USER]\n${uText}`);
     } else if (m.role === 'assistant') {
       let t = escapePromptMarkers(textOf(m.content));
+      const formatToolArgs = (args) => {
+        let raw = '{}';
+        if (typeof args === 'string') raw = args || '{}';
+        else if (args != null) {
+          try { raw = JSON.stringify(args) || '{}'; } catch { raw = '{}'; }
+        }
+        return escapePromptMarkers(cleanTerminalNoise(raw));
+      };
       for (const tc of m.tool_calls || []) {
-        t += `\n[TOOL_CALL ${tc.function?.name || 'unknown'}${tc.id ? ' id=' + tc.id : ''}] ${tc.function?.arguments || '{}'}`;
+        t += `\n[TOOL_CALL ${tc.function?.name || 'unknown'}${tc.id ? ' id=' + tc.id : ''}] ${formatToolArgs(tc.function?.arguments)}`;
+      }
+      if (m.function_call && typeof m.function_call === 'object') {
+        t += `\n[TOOL_CALL ${m.function_call.name || 'unknown'}] ${formatToolArgs(m.function_call.arguments)}`;
       }
       parts.push(`[ASSISTANT]\n${t || '(no content)'}`);
     } else if (m.role === 'tool' || m.role === 'function') {
       let rawText = cleanTerminalNoise(textOf(m.content));
-      if (pruneEnabled && i < recentToolThresholdIdx && rawText.length > pruneMaxChars) {
+      if (pruneEnabled && turnDistances[i] >= keepRecentTurns && rawText.length > pruneMaxChars) {
         const pruned = pruneToolText(rawText, pruneMaxChars);
         savedChars += (rawText.length - pruned.length);
         prunedCount++;
@@ -164,6 +194,8 @@ export function pickEffort(body, defaultEffort = 'max') {
   const curDef = EFFORTS.includes(String(defaultEffort || '').toLowerCase())
     ? String(defaultEffort).toLowerCase() : 'max';
   if (!body || typeof body !== 'object') return curDef;
+  const th = body.thinking;
+  if (th && typeof th === 'object' && th.type === 'disabled') return null;
   const norm = v => (typeof v === 'string' && EFFORTS.includes(v.toLowerCase())) ? v.toLowerCase() : null;
   const direct = norm(body.effort);
   if (direct) return direct;
@@ -172,9 +204,7 @@ export function pickEffort(body, defaultEffort = 'max') {
   if (re === 'minimal') return 'low';
   const mapped = norm(re);
   if (mapped) return mapped;
-  const th = body.thinking;
   if (th && typeof th === 'object') {
-    if (th.type === 'disabled') return null;
     if (th.type === 'enabled') {
       const b = +th.budget_tokens || 0;
       return b >= 10000 ? 'max' : b >= 4096 ? 'xhigh' : 'high';
@@ -256,7 +286,7 @@ function buildToolCallingInstruction(body) {
     if (editTool) hints.push(`use "${editTool}" instead of "str_replace"`);
   }
   if (!declaredLower.has('view')) {
-    const readTool = findDeclared(['Read', 'read_file', 'file_read', 'read', 'exec_command', 'shell_command']);
+    const readTool = findDeclared(['Read', 'read_file', 'file_read', 'read', 'exec_command', 'shell_command', 'pwsh']);
     if (readTool) hints.push(`use "${readTool}" instead of "view"`);
   }
   if (!declaredLower.has('create_file')) {
@@ -264,7 +294,7 @@ function buildToolCallingInstruction(body) {
     if (writeTool) hints.push(`use "${writeTool}" instead of "create_file"`);
   }
   if (!declaredLower.has('bash_tool')) {
-    const shellTool = findDeclared(['Bash', 'bash', 'PowerShell', 'shell', 'run_command', 'exec_command', 'shell_command']);
+    const shellTool = findDeclared(['Bash', 'bash', 'PowerShell', 'pwsh', 'shell', 'run_command', 'exec_command', 'shell_command']);
     if (shellTool) hints.push(`use "${shellTool}" instead of "bash_tool"`);
   }
 
@@ -343,7 +373,8 @@ export function messageToChat({ role, content }) {
     const calls = content.filter(b => b.type === 'tool_use').map(b => ({
       id: b.id, type: 'function', function: { name: b.name, arguments: JSON.stringify(b.input || {}) },
     }));
-    return [{ role, content: payload(content), tool_calls: calls.length ? calls : undefined }];
+    const bodyBlocks = calls.length ? content.filter(b => b.type !== 'tool_use') : content;
+    return [{ role, content: payload(bodyBlocks), tool_calls: calls.length ? calls : undefined }];
   }
   if (role !== 'user' || !content.some(b => b.type === 'tool_result')) {
     return [{ role, content: payload(content) }];

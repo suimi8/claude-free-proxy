@@ -297,18 +297,40 @@ export async function uploadOne(acct, img, options = {}) {
   headers['content-type'] = `multipart/form-data; boundary=${boundary}`;
 
   const dispatcher = getSharedDispatcher();
+  const ctl = new AbortController();
+  let uploadTimedOut = false;
+  const onParentAbort = () => ctl.abort(signal?.reason);
+  if (signal) {
+    if (signal.aborted) throw clientGoneError();
+    signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const uploadTimer = setTimeout(() => {
+    uploadTimedOut = true;
+    ctl.abort(new Error('upload timeout after 30000ms'));
+  }, 30_000);
+  uploadTimer.unref?.();
   let r, txt;
   try {
     r = await undiciFetch(`${base}/api/${org}/upload`, {
       method: 'POST',
       headers,
       body: bodyBuffer,
-      signal,
+      signal: ctl.signal,
       dispatcher,
     });
     txt = await r.text();
   } catch (err) {
-    if (err?.name === 'AbortError' || signal?.aborted) {
+    if (signal?.aborted) {
+      throw clientGoneError();
+    }
+    if (uploadTimedOut) {
+      throw Object.assign(new Error('upload network error: timeout after 30000ms'), {
+        status: 0,
+        kind: 'transient',
+        retryable: true,
+      });
+    }
+    if (err?.name === 'AbortError') {
       throw clientGoneError();
     }
     throw Object.assign(new Error(`upload network error: ${err.message || err}`), {
@@ -316,6 +338,9 @@ export async function uploadOne(acct, img, options = {}) {
       kind: 'transient',
       retryable: true,
     });
+  } finally {
+    clearTimeout(uploadTimer);
+    if (signal) signal.removeEventListener('abort', onParentAbort);
   }
 
   if (!r.ok) {
@@ -392,7 +417,8 @@ export async function uploadImages(arg1, arg2, arg3, arg4, arg5) {
   base = base || acct?.base || DEFAULT_BASE || 'https://claude.ai';
   ua = ua || acct?.ua || DEFAULT_UA;
 
-  const tasks = images.map(async ref => {
+  const tasks = images.map(async (ref, idx) => {
+    const imgIndex = idx + 1;
     if (signal?.aborted) throw clientGoneError();
     try {
       const img = await resolveImage(ref, signal);
@@ -404,17 +430,19 @@ export async function uploadImages(arg1, arg2, arg3, arg4, arg5) {
         uuid = await uploadOne(acct, img, { base, ua, signal });
         IMAGE_CACHE.set(key, { uuid, at: Date.now() });
       }
-      return { ok: true, uuid };
+      return { ok: true, index: imgIndex, uuid };
     } catch (e) {
       if (e?.name === 'AbortError' || signal?.aborted) throw clientGoneError();
       if (e?.retryable) throw e;
-      console.warn(`[image] 本张跳过: ${String(e.message || e).slice(0, 160)}`);
-      return { ok: false, err: String(e.message || e).slice(0, 160) };
+      const reason = String(e.message || e).slice(0, 160);
+      console.warn(`[image] 第 ${imgIndex} 张跳过: ${reason}`);
+      return { ok: false, index: imgIndex, err: `第 ${imgIndex} 张图片 (#${imgIndex}): ${reason}` };
     }
   });
 
   const results = await Promise.all(tasks);
   const uuids = results.filter(r => r.ok).map(r => r.uuid);
   const failed = results.filter(r => !r.ok).map(r => r.err);
-  return { uuids, failed };
+  const failedIndices = results.filter(r => !r.ok).map(r => r.index);
+  return { uuids, failed, failedIndices };
 }

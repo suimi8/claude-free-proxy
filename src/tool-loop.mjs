@@ -58,11 +58,20 @@ function buildCorrectionPrompt(rejectedEntries, declaredNames) {
   const codexHint = shellTool && !declaredLower.has('read') && !declaredLower.has('read_file')
     ? `\nTo read files or inspect directories, call "${shellTool}" from the session tool schemas instead of "view".`
     : '';
+  const psTool = declaredNames.find((n) => n.toLowerCase() === 'pwsh' || n.toLowerCase() === 'powershell');
+  const attemptedBashTool = rejectedEntries.some(({ meta }) => {
+    const a = String(meta?.attempted || '').toLowerCase();
+    return a === 'bash_tool' || a === 'repl';
+  });
+  const psHint = psTool && attemptedBashTool
+    ? `\nTo run shell commands in this session, call "${psTool}" via native tool_use with PowerShell syntax instead of "bash_tool".`
+    : '';
   return (
     'Tool execution feedback: the previous tool call was skipped because that tool is not defined in the current tool schemas.\n' +
     `${lines.join('\n')}\n` +
     'Please retry using an appropriate tool from the session tool schemas via native tool_use, without apologizing or repeating earlier prose.' +
-    codexHint
+    codexHint +
+    psHint
   );
 }
 
@@ -121,6 +130,7 @@ export function wrapRunWithHostedTools(run, opts = {}) {
     let searchRounds = 0;
     let correctionRetries = 0;
     let emittedClientContent = false;
+    let emittedPassthroughTool = false;
 
     for (;;) {
       // 上一轮结束后的收尾事件（message_delta / message_stop）先暂存，等判定是否续写
@@ -131,12 +141,14 @@ export function wrapRunWithHostedTools(run, opts = {}) {
       let iterText = '';
       let blockSeq = 0;
       const buffered = new Map(); // index -> { id, name, parts[], input, seq }
-      const passthrough = new Map(); // index -> { id, name, parts[], input, seq }（透传给客户端的工具调用，续写时要写进 assistant 消息）
+      const passthrough = new Map(); // index -> { id, name, parts[], input, seq }（透传给客户端的工具调用，不纳入代理侧续写 tool_calls 以免悬空无结果）
       const clientIndexMap = new Map(); // upstream index -> client output index
       const rejectedBlocks = new Map(); // upstream index -> { meta, events[] }
+      const thinkingIndices = new Set(); // thinking-only blocks never count as substantive client content
 
-      const flushRejected = function* () {
+      const flushRejected = function* (hasPassthrough = false) {
         for (const entry of rejectedBlocks.values()) {
+          if (hasPassthrough && entry.meta?.silentIfPassed === true) continue;
           const outIdx = (nextInTurn++) + baseIndex;
           for (const rev of entry.events) {
             emittedClientContent = true;
@@ -173,10 +185,18 @@ export function wrapRunWithHostedTools(run, opts = {}) {
           }
           if (cb.type === 'tool_use' && typeof cb.name === 'string' && idx != null) {
             passthrough.set(idx, { id: cb.id, name: cb.name, parts: [], input: cb.input, seq: blockSeq++ });
+            emittedPassthroughTool = true;
+          }
+          if (cb.type === 'text' && typeof cb.text === 'string' && cb.text) {
+            iterText += cb.text;
           }
           const outIdx = idx == null ? ev.index : (nextInTurn++) + baseIndex;
           if (idx != null) clientIndexMap.set(idx, outIdx);
-          emittedClientContent = true;
+          if (cb.type === 'thinking') {
+            if (idx != null) thinkingIndices.add(idx);
+          } else {
+            emittedClientContent = true;
+          }
           yield { ...ev, index: outIdx };
           continue;
         }
@@ -200,7 +220,10 @@ export function wrapRunWithHostedTools(run, opts = {}) {
           }
           const d = ev.delta || {};
           if (d.type === 'text_delta' && typeof d.text === 'string') iterText += d.text;
-          emittedClientContent = true;
+          const isThinkingDelta = (idx != null && thinkingIndices.has(idx))
+            || d.type === 'thinking_delta'
+            || d.type === 'thinking_summary_delta';
+          if (!isThinkingDelta) emittedClientContent = true;
           const outIdx = idx != null && clientIndexMap.has(idx) ? clientIndexMap.get(idx) : (idx == null ? ev.index : idx + baseIndex);
           yield { ...ev, index: outIdx };
           continue;
@@ -213,7 +236,8 @@ export function wrapRunWithHostedTools(run, opts = {}) {
             continue;
           }
           if (buffered.has(idx)) continue;
-          emittedClientContent = true;
+          const isThinkingStop = idx != null && thinkingIndices.has(idx);
+          if (!isThinkingStop) emittedClientContent = true;
           const outIdx = idx != null && clientIndexMap.has(idx) ? clientIndexMap.get(idx) : (idx == null ? ev.index : idx + baseIndex);
           yield { ...ev, index: outIdx };
           continue;
@@ -236,7 +260,7 @@ export function wrapRunWithHostedTools(run, opts = {}) {
             ...currentBody,
             messages: [
               ...(currentBody.messages || []),
-              { role: 'assistant', content: iterText || '(attempted an undeclared tool call)' },
+              { role: 'assistant', content: iterText.trim() ? iterText : '(attempted an undeclared tool call)' },
               { role: 'user', content: correctionText },
             ],
           };
@@ -260,8 +284,14 @@ export function wrapRunWithHostedTools(run, opts = {}) {
           active = current = next;
           continue;
         }
-        yield* flushRejected();
-        if (pendingDelta) yield pendingDelta;
+        yield* flushRejected(passthrough.size > 0);
+        if (pendingDelta) {
+          if (emittedPassthroughTool && pendingDelta.delta?.stop_reason && pendingDelta.delta.stop_reason !== 'tool_use') {
+            yield { ...pendingDelta, delta: { ...pendingDelta.delta, stop_reason: 'tool_use' } };
+          } else {
+            yield pendingDelta;
+          }
+        }
         if (pendingStop) yield pendingStop;
         return;
       }
@@ -321,21 +351,14 @@ export function wrapRunWithHostedTools(run, opts = {}) {
       }
 
       // 构造续写消息：assistant(tool_calls) + 每个托管工具的 tool_result。
-      // tool_calls 按块索引保留本轮的生成顺序，并同时写入透传给客户端的工具调用——
-      // 它们的结果本轮不存在（客户端尚未执行），但不写的话续写时模型会以为自己没调用过而重复发起
-      const toolCallsByIdx = new Map();
-      for (const [idx, c] of passthrough) {
-        const argsText = c.parts.join('') || inlineInputText(c.input) || '{}';
-        toolCallsByIdx.set(idx, { id: c.id, type: 'function', function: { name: c.name, arguments: argsText } });
-      }
-      for (const r of results) {
-        const sortKey = typeof r.idx === 'number' ? r.idx : 1e9 + r.seq;
-        toolCallsByIdx.set(sortKey, { id: r.id, type: 'function', function: { name: r.name, arguments: r.argsText } });
-      }
+      // 仅写入本轮已执行的托管工具调用，避免留下没有对应 role: 'tool' 结果的悬空 tool_calls
+      const hostedCalls = [...results]
+        .sort((a, b) => (typeof a.idx === 'number' ? a.idx : 1e9 + a.seq) - (typeof b.idx === 'number' ? b.idx : 1e9 + b.seq))
+        .map((r) => ({ id: r.id, type: 'function', function: { name: r.name, arguments: r.argsText } }));
       const asst = {
         role: 'assistant',
         content: iterText || '',
-        tool_calls: [...toolCallsByIdx.entries()].sort((a, b) => a[0] - b[0]).map(([, call]) => call),
+        tool_calls: hostedCalls,
       };
       const toolMsgs = results.map((r) => ({
         role: 'tool', tool_call_id: r.id, name: r.name, content: r.text,
